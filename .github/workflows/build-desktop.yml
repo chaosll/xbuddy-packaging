@@ -1,0 +1,627 @@
+name: Build Desktop
+
+on:
+  workflow_dispatch:
+    inputs:
+      platform:
+        description: 要构建的平台
+        type: choice
+        options: [all, macos, windows]
+        default: all
+      brand:
+        description: 品牌
+        type: string
+        default: xbuddy
+      mode:
+        description: 环境
+        type: string
+        default: prod
+      xbuddy_ref:
+        description: XBuddy 业务仓分支、标签或提交
+        type: string
+        default: main
+      engine_ref:
+        description: DSH 引擎仓分支、标签或提交
+        type: string
+        default: main
+      macos_signed:
+        description: macOS 是否打签名与公证包
+        type: boolean
+        default: true
+      windows_signed:
+        description: Windows 是否打签名包
+        type: boolean
+        default: false
+      upload_oss:
+        description: 是否将打包产物上传到阿里云 OSS
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    name: Validate brand and mode
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.prepare.outputs.matrix }}
+      version: ${{ steps.prepare.outputs.version }}
+    steps:
+      - name: Set up Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: '24'
+
+      - name: Validate Yunxiao and signing options
+        shell: bash
+        env:
+          YUNXIAO_XBUDDY_REPO_URL: ${{ vars.YUNXIAO_XBUDDY_REPO_URL }}
+          YUNXIAO_HARNESS_REPO_URL: ${{ vars.YUNXIAO_HARNESS_REPO_URL }}
+          YUNXIAO_GIT_TOKEN: ${{ secrets.YUNXIAO_GIT_TOKEN }}
+          XBUDDY_PLATFORM: ${{ inputs.platform }}
+          XBUDDY_WINDOWS_SIGNED: ${{ inputs.windows_signed }}
+        run: |
+          set -euo pipefail
+          failed=0
+          for name in YUNXIAO_XBUDDY_REPO_URL YUNXIAO_HARNESS_REPO_URL YUNXIAO_GIT_TOKEN; do
+            if [[ -z "${!name:-}" ]]; then
+              echo "::error::缺少 GitHub Actions 配置 $name"
+              failed=1
+            fi
+          done
+          if [[ "${YUNXIAO_GIT_TOKEN:-}" == "PLEASE_REPLACE_WITH_YUNXIAO_TOKEN" ]]; then
+            echo "::error::请先在仓库 Settings -> Secrets 中将 YUNXIAO_GIT_TOKEN 替换为真实的云效私人访问令牌"
+            failed=1
+          fi
+          if [[ "$XBUDDY_WINDOWS_SIGNED" == "true" && ( "$XBUDDY_PLATFORM" == "all" || "$XBUDDY_PLATFORM" == "windows" ) ]]; then
+            echo "::error::当前 GitHub 托管的 windows-latest Runner 暂不支持 DSH 硬件 U 盾 Windows 签名，请取消勾选 windows_signed，或在本地签名主机/后续接入自托管 Runner 后再开启"
+            failed=1
+          fi
+          exit "$failed"
+
+      - name: Check out XBuddy from Yunxiao
+        shell: bash
+        env:
+          REPO_URL: ${{ vars.YUNXIAO_XBUDDY_REPO_URL }}
+          REPO_REF: ${{ inputs.xbuddy_ref }}
+          REPO_TOKEN: ${{ secrets.YUNXIAO_GIT_TOKEN }}
+        run: |
+          set -euo pipefail
+          node --input-type=module <<'NODE'
+          import { execFileSync } from 'node:child_process'
+          const repoUrl = process.env.REPO_URL?.trim()
+          const ref = process.env.REPO_REF?.trim()
+          const token = process.env.REPO_TOKEN?.trim()
+          if (!repoUrl || !ref || !token) throw new Error('缺少云效拉取所需配置')
+          const basic = Buffer.from(`oauth2:${token}`, 'utf8').toString('base64')
+          const authHeader = `Authorization: Basic ${basic}`
+          console.log(`::add-mask::${basic}`)
+          console.log(`::add-mask::${authHeader}`)
+          const git = (args) =>
+            execFileSync('git', args, {
+              stdio: 'inherit',
+              env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+            })
+          git(['init', '.'])
+          git(['remote', 'add', 'origin', repoUrl])
+          try {
+            git(['-c', `http.extraHeader=${authHeader}`, 'fetch', '--no-tags', '--depth=1', 'origin', ref])
+            git(['checkout', '--detach', 'FETCH_HEAD'])
+          } catch {
+            if (!/^[0-9a-f]{7,40}$/i.test(ref)) {
+              throw new Error(`无法从云效拉取 xbuddy 引用: ${ref}`)
+            }
+            try {
+              git(['-c', `http.extraHeader=${authHeader}`, 'fetch', '--no-tags', 'origin'])
+              git(['checkout', '--detach', ref])
+            } catch {
+              throw new Error(`无法从云效检出 xbuddy 提交: ${ref}`)
+            }
+          }
+          const head = execFileSync('git', ['rev-parse', '--short', 'HEAD'], { encoding: 'utf8' }).trim()
+          console.log(`✓ 已检出 XBuddy: ref=${ref} commit=${head}`)
+          NODE
+
+      - name: Validate brand, mode, version, and build matrix
+        id: prepare
+        shell: bash
+        env:
+          XBUDDY_BRAND: ${{ inputs.brand }}
+          XBUDDY_MODE: ${{ inputs.mode }}
+          XBUDDY_PLATFORM: ${{ inputs.platform }}
+          XBUDDY_MACOS_SIGNED: ${{ inputs.macos_signed }}
+          XBUDDY_WINDOWS_SIGNED: ${{ inputs.windows_signed }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$XBUDDY_BRAND" =~ ^[a-z0-9][a-z0-9_-]*$ || "$XBUDDY_BRAND" == "_default" ]]; then
+            echo "::error::无效的品牌名: $XBUDDY_BRAND"
+            exit 1
+          fi
+          if [[ ! -f "brand/$XBUDDY_BRAND/brand.json" ]]; then
+            echo "::error::品牌不存在，缺少 brand/$XBUDDY_BRAND/brand.json"
+            exit 1
+          fi
+          if [[ ! "$XBUDDY_MODE" =~ ^[a-z0-9]+(-[a-z0-9]+)*$ || "$XBUDDY_MODE" == "base" || "$XBUDDY_MODE" == "local" ]]; then
+            echo "::error::无效的环境名: $XBUDDY_MODE"
+            exit 1
+          fi
+          if [[ ! -f "brand/$XBUDDY_BRAND/.env.$XBUDDY_MODE" ]]; then
+            echo "::error::环境不存在，缺少 brand/$XBUDDY_BRAND/.env.$XBUDDY_MODE"
+            exit 1
+          fi
+          version="$(node scripts/version.ts --mode "$XBUDDY_MODE")"
+          if [[ -z "$version" ]]; then
+            echo "::error::无法计算构建版本号"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          node --input-type=module <<'NODE' >> "$GITHUB_OUTPUT"
+          const targets = [
+            {
+              platform: 'macos',
+              label: 'macOS arm64',
+              runner: 'macos-15',
+              target: 'mac:arm64',
+              installer: 'dmg',
+              directory: 'darwin-arm64',
+              signed: process.env.XBUDDY_MACOS_SIGNED === 'true',
+            },
+            {
+              platform: 'windows',
+              label: 'Windows x64',
+              runner: 'windows-latest',
+              target: 'win:x64',
+              installer: 'exe',
+              directory: 'win32-x64',
+              signed: process.env.XBUDDY_WINDOWS_SIGNED === 'true',
+            },
+          ]
+          const selected = targets.filter(
+            item => process.env.XBUDDY_PLATFORM === 'all' || process.env.XBUDDY_PLATFORM === item.platform,
+          )
+          if (!selected.length) throw new Error(`不支持的平台选项: ${process.env.XBUDDY_PLATFORM}`)
+          console.log(`matrix=${JSON.stringify({ include: selected })}`)
+          console.log(`has_macos_signed=${selected.some(item => item.platform === 'macos' && item.signed)}`)
+          console.log(`oss_targets=${selected.map(item => item.target.replace(':', '-')).join(',')}`)
+          NODE
+          echo "校验通过: brand=$XBUDDY_BRAND mode=$XBUDDY_MODE platform=$XBUDDY_PLATFORM version=$version macos_signed=$XBUDDY_MACOS_SIGNED windows_signed=$XBUDDY_WINDOWS_SIGNED"
+
+      - name: Validate macOS signing certificate and settings
+        if: steps.prepare.outcome == 'success' && steps.prepare.outputs.has_macos_signed == 'true'
+        shell: bash
+        env:
+          MACOS_P12_BASE64: ${{ secrets.MACOS_P12_BASE64 }}
+          MACOS_P12_PASSWORD: ${{ secrets.MACOS_P12_PASSWORD }}
+          MACOS_APPLE_ID: ${{ secrets.MACOS_APPLE_ID }}
+          MACOS_APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.MACOS_APPLE_APP_SPECIFIC_PASSWORD }}
+          MACOS_SIGNING_IDENTITY: ${{ vars.MACOS_SIGNING_IDENTITY }}
+          MACOS_TEAM_ID: ${{ vars.MACOS_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          failed=0
+          for name in MACOS_APPLE_ID MACOS_APPLE_APP_SPECIFIC_PASSWORD MACOS_SIGNING_IDENTITY MACOS_TEAM_ID; do
+            if [[ -z "${!name:-}" ]]; then
+              echo "::error::构建 macOS 签名包缺少 GitHub Actions 配置 $name"
+              failed=1
+            fi
+          done
+          if ! node scripts/preflight.ts check-p12; then
+            failed=1
+          fi
+          exit "$failed"
+
+      - name: Validate Aliyun OSS and Feishu settings
+        if: "!cancelled() && steps.prepare.outcome == 'success' && inputs.upload_oss"
+        shell: bash
+        env:
+          ALIYUN_OSS_ACCESS_KEY_ID: ${{ secrets.ALIYUN_OSS_ACCESS_KEY_ID }}
+          ALIYUN_OSS_ACCESS_KEY_SECRET: ${{ secrets.ALIYUN_OSS_ACCESS_KEY_SECRET }}
+          ALIYUN_OSS_BUCKET: ${{ vars.ALIYUN_OSS_BUCKET }}
+          ALIYUN_OSS_REGION: ${{ vars.ALIYUN_OSS_REGION }}
+          ALIYUN_OSS_ENDPOINT: ${{ vars.ALIYUN_OSS_ENDPOINT }}
+          ALIYUN_OSS_PREFIX: ${{ vars.ALIYUN_OSS_PREFIX }}
+          FEISHU_WEBHOOK_URL: ${{ secrets.FEISHU_WEBHOOK_URL }}
+          XBUDDY_BRAND: ${{ inputs.brand }}
+          XBUDDY_MODE: ${{ inputs.mode }}
+          XBUDDY_VERSION: ${{ steps.prepare.outputs.version }}
+          XBUDDY_OSS_TARGETS: ${{ steps.prepare.outputs.oss_targets }}
+        run: |
+          set -euo pipefail
+          node scripts/oss.ts preflight \
+            --brand "$XBUDDY_BRAND" \
+            --mode "$XBUDDY_MODE" \
+            --targets "$XBUDDY_OSS_TARGETS" \
+            --version "$XBUDDY_VERSION" \
+            --cache-dir "$RUNNER_TEMP/ossutil-cache"
+
+  build:
+    name: ${{ matrix.label }}
+    needs: validate
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.validate.outputs.matrix) }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      XBUDDY_BRAND: ${{ inputs.brand }}
+      XBUDDY_MODE: ${{ inputs.mode }}
+      XBUDDY_TARGET: ${{ matrix.target }}
+      XBUDDY_PLATFORM: ${{ matrix.platform }}
+      XBUDDY_SIGNED: ${{ matrix.signed }}
+      XBUDDY_VERSION: ${{ needs.validate.outputs.version }}
+      XBUDDY_UPLOAD_OSS: ${{ inputs.upload_oss }}
+      npm_config_fetch_timeout: '1200000'
+      DSH_RESOURCE_DOWNLOAD_TIMEOUT_MS: '1200000'
+    steps:
+      - name: Set up Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: '24'
+
+      - name: Check out XBuddy from Yunxiao
+        shell: bash
+        env:
+          REPO_URL: ${{ vars.YUNXIAO_XBUDDY_REPO_URL }}
+          REPO_REF: ${{ inputs.xbuddy_ref }}
+          REPO_TOKEN: ${{ secrets.YUNXIAO_GIT_TOKEN }}
+        run: |
+          set -euo pipefail
+          node --input-type=module <<'NODE'
+          import { execFileSync } from 'node:child_process'
+          const repoUrl = process.env.REPO_URL?.trim()
+          const ref = process.env.REPO_REF?.trim()
+          const token = process.env.REPO_TOKEN?.trim()
+          if (!repoUrl || !ref || !token) throw new Error('缺少云效拉取所需配置')
+          const basic = Buffer.from(`oauth2:${token}`, 'utf8').toString('base64')
+          const authHeader = `Authorization: Basic ${basic}`
+          console.log(`::add-mask::${basic}`)
+          console.log(`::add-mask::${authHeader}`)
+          const git = (args) =>
+            execFileSync('git', args, {
+              stdio: 'inherit',
+              env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+            })
+          git(['init', '.'])
+          git(['remote', 'add', 'origin', repoUrl])
+          try {
+            git(['-c', `http.extraHeader=${authHeader}`, 'fetch', '--no-tags', '--depth=1', 'origin', ref])
+            git(['checkout', '--detach', 'FETCH_HEAD'])
+          } catch {
+            if (!/^[0-9a-f]{7,40}$/i.test(ref)) {
+              throw new Error(`无法从云效拉取 xbuddy 引用: ${ref}`)
+            }
+            try {
+              git(['-c', `http.extraHeader=${authHeader}`, 'fetch', '--no-tags', 'origin'])
+              git(['checkout', '--detach', ref])
+            } catch {
+              throw new Error(`无法从云效检出 xbuddy 提交: ${ref}`)
+            }
+          }
+          const head = execFileSync('git', ['rev-parse', '--short', 'HEAD'], { encoding: 'utf8' }).trim()
+          console.log(`✓ 已检出 XBuddy: ref=${ref} commit=${head}`)
+          NODE
+
+      - name: Preflight macOS notarization
+        if: matrix.platform == 'macos' && matrix.signed
+        shell: bash
+        env:
+          MACOS_APPLE_ID: ${{ secrets.MACOS_APPLE_ID }}
+          MACOS_APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.MACOS_APPLE_APP_SPECIFIC_PASSWORD }}
+          MACOS_TEAM_ID: ${{ vars.MACOS_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          node scripts/preflight.ts check-notary
+
+      - name: Check out DSH engine from Yunxiao
+        shell: bash
+        env:
+          REPO_URL: ${{ vars.YUNXIAO_HARNESS_REPO_URL }}
+          REPO_REF: ${{ inputs.engine_ref }}
+          REPO_TOKEN: ${{ secrets.YUNXIAO_GIT_TOKEN }}
+        run: |
+          set -euo pipefail
+          node --input-type=module <<'NODE'
+          import { execFileSync } from 'node:child_process'
+          import { mkdirSync, rmSync } from 'node:fs'
+          const repoUrl = process.env.REPO_URL?.trim()
+          const ref = process.env.REPO_REF?.trim()
+          const token = process.env.REPO_TOKEN?.trim()
+          if (!repoUrl || !ref || !token) throw new Error('缺少云效拉取所需配置')
+          const basic = Buffer.from(`oauth2:${token}`, 'utf8').toString('base64')
+          const authHeader = `Authorization: Basic ${basic}`
+          console.log(`::add-mask::${basic}`)
+          console.log(`::add-mask::${authHeader}`)
+          rmSync('dsh', { recursive: true, force: true })
+          mkdirSync('dsh', { recursive: true })
+          const git = (args) =>
+            execFileSync('git', ['-C', 'dsh', ...args], {
+              stdio: 'inherit',
+              env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+            })
+          git(['init', '.'])
+          git(['remote', 'add', 'origin', repoUrl])
+          try {
+            git(['-c', `http.extraHeader=${authHeader}`, 'fetch', '--no-tags', '--depth=1', 'origin', ref])
+            git(['checkout', '--detach', 'FETCH_HEAD'])
+          } catch {
+            if (!/^[0-9a-f]{7,40}$/i.test(ref)) {
+              throw new Error(`无法从云效拉取 xbuddy-harness 引用: ${ref}`)
+            }
+            try {
+              git(['-c', `http.extraHeader=${authHeader}`, 'fetch', '--no-tags', 'origin'])
+              git(['checkout', '--detach', ref])
+            } catch {
+              throw new Error(`无法从云效检出 xbuddy-harness 提交: ${ref}`)
+            }
+          }
+          const head = execFileSync('git', ['-C', 'dsh', 'rev-parse', '--short', 'HEAD'], { encoding: 'utf8' }).trim()
+          console.log(`✓ 已检出 DSH 引擎: ref=${ref} commit=${head}`)
+          NODE
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@b307475762933b98ed359c036b0e51f26b63b74b # v5.0.0
+
+      - name: Exclude build and temp paths from Windows Defender
+        if: matrix.platform == 'windows'
+        run: |
+          $paths = @($env:GITHUB_WORKSPACE, $env:TEMP, $env:RUNNER_TEMP, $(if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'Temp' })) |
+            Where-Object { $_ -and (Test-Path -LiteralPath $_) } |
+            Select-Object -Unique
+          foreach ($path in $paths) {
+            try {
+              Add-MpPreference -ExclusionPath $path -ErrorAction Stop
+            } catch {
+              Write-Warning "Skipping Windows Defender exclusion for ${path}: $($_.Exception.Message)"
+            }
+          }
+
+      - name: Install dependencies
+        run: |
+          pnpm install --frozen-lockfile && pnpm --dir dsh install --frozen-lockfile
+
+      - name: Prepare macOS signing config
+        id: macos_signing
+        if: matrix.platform == 'macos' && matrix.signed
+        shell: bash
+        env:
+          MACOS_P12_BASE64: ${{ secrets.MACOS_P12_BASE64 }}
+          MACOS_P12_PASSWORD: ${{ secrets.MACOS_P12_PASSWORD }}
+          MACOS_APPLE_ID: ${{ secrets.MACOS_APPLE_ID }}
+          MACOS_APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.MACOS_APPLE_APP_SPECIFIC_PASSWORD }}
+          MACOS_SIGNING_IDENTITY: ${{ vars.MACOS_SIGNING_IDENTITY }}
+          MACOS_TEAM_ID: ${{ vars.MACOS_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          umask 077
+          signing_dir="$(mktemp -d "${RUNNER_TEMP:?}/xbuddy-macos-signing.XXXXXX")"
+          config="$signing_dir/.env.macos"
+          certificate="$signing_dir/xbuddy-ci-signing.p12"
+          cleanup() { rm -rf -- "$signing_dir"; }
+          trap cleanup EXIT
+          node --input-type=module - "$config" "$certificate" <<'NODE'
+          import { writeFileSync } from 'node:fs'
+          const [config, certificate] = process.argv.slice(2)
+          const required = ['MACOS_P12_BASE64', 'MACOS_P12_PASSWORD', 'MACOS_APPLE_ID',
+            'MACOS_APPLE_APP_SPECIFIC_PASSWORD', 'MACOS_SIGNING_IDENTITY', 'MACOS_TEAM_ID']
+          for (const name of required) {
+            if (!process.env[name]) throw new Error(`Missing GitHub Actions setting ${name}`)
+          }
+          const settings = {
+            CSC_LINK: 'xbuddy-ci-signing.p12',
+            CSC_KEY_PASSWORD: process.env.MACOS_P12_PASSWORD,
+            DSH_DESKTOP_MACOS_SIGNING_IDENTITY: process.env.MACOS_SIGNING_IDENTITY,
+            DSH_DESKTOP_MACOS_TEAM_ID: process.env.MACOS_TEAM_ID,
+            APPLE_ID: process.env.MACOS_APPLE_ID,
+            APPLE_APP_SPECIFIC_PASSWORD: process.env.MACOS_APPLE_APP_SPECIFIC_PASSWORD,
+            APPLE_TEAM_ID: process.env.MACOS_TEAM_ID,
+          }
+          const base64 = process.env.MACOS_P12_BASE64.replace(/\s/g, '')
+          const bytes = Buffer.from(base64, 'base64')
+          if (!bytes.length || bytes.toString('base64') !== base64) throw new Error('MACOS_P12_BASE64 must be standard Base64')
+          const lines = Object.entries(settings).map(([key, value]) => {
+            const quote = ['"', "'", '`'].find(candidate => !value.includes(candidate))
+            if (!quote || /[\r\n]/.test(value) || value.trim() !== value) throw new Error(`Invalid value for ${key}`)
+            return `${key}=${quote}${value}${quote}`
+          })
+          writeFileSync(certificate, bytes, { flag: 'wx', mode: 0o600 })
+          writeFileSync(config, lines.join('\n') + '\n', { flag: 'wx', mode: 0o600 })
+          NODE
+          echo "dir=$signing_dir" >> "$GITHUB_OUTPUT"
+          echo "config=$config" >> "$GITHUB_OUTPUT"
+          trap - EXIT
+
+      - name: Preflight engine configuration and toolchain
+        env:
+          DSH_DESKTOP_MACOS_ENV_FILE: ${{ steps.macos_signing.outputs.config }}
+        run: |
+          $script = Join-Path $env:RUNNER_TEMP 'xbuddy-engine-check.mjs'
+          @'
+          import { resolve } from 'node:path'
+          import { pathToFileURL } from 'node:url'
+          const { runEngineDesktopCheck } = await import(pathToFileURL(resolve('scripts/preflight.ts')).href)
+          const env = { ...process.env }
+          if (!env.DSH_DESKTOP_MACOS_ENV_FILE) delete env.DSH_DESKTOP_MACOS_ENV_FILE
+          const errors = await runEngineDesktopCheck({
+            root: process.cwd(),
+            target: process.env.XBUDDY_TARGET,
+            signed: process.env.XBUDDY_SIGNED === 'true',
+            env,
+            engineDir: resolve('dsh'),
+            buildVersion: process.env.XBUDDY_VERSION,
+          })
+          if (errors.length > 0) {
+            for (const error of errors) console.error(`✗ ${error}`)
+            process.exit(1)
+          }
+          console.log(`✓ 引擎预检通过: target=${process.env.XBUDDY_TARGET} signed=${process.env.XBUDDY_SIGNED} version=${process.env.XBUDDY_VERSION}`)
+          '@ | Set-Content -LiteralPath $script -Encoding utf8
+          try {
+            pnpm exec node $script
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            Remove-Item -LiteralPath $script -Force -ErrorAction SilentlyContinue
+          }
+
+      - name: Build the engine
+        run: pnpm sync
+
+      - name: Build macOS package
+        if: matrix.platform == 'macos'
+        shell: bash
+        env:
+          DSH_DESKTOP_MACOS_ENV_FILE: ${{ steps.macos_signing.outputs.config }}
+          XBUDDY_DOWNLOAD_URL_FILE: ${{ runner.temp }}/download-url/url.txt
+          ALIYUN_OSS_ACCESS_KEY_ID: ${{ secrets.ALIYUN_OSS_ACCESS_KEY_ID }}
+          ALIYUN_OSS_ACCESS_KEY_SECRET: ${{ secrets.ALIYUN_OSS_ACCESS_KEY_SECRET }}
+          ALIYUN_OSS_BUCKET: ${{ vars.ALIYUN_OSS_BUCKET }}
+          ALIYUN_OSS_REGION: ${{ vars.ALIYUN_OSS_REGION }}
+          ALIYUN_OSS_ENDPOINT: ${{ vars.ALIYUN_OSS_ENDPOINT }}
+          ALIYUN_OSS_PREFIX: ${{ vars.ALIYUN_OSS_PREFIX }}
+          FEISHU_WEBHOOK_URL: ${{ secrets.FEISHU_WEBHOOK_URL }}
+        run: |
+          set -euo pipefail
+          signed_flag="--no-signed"
+          if [[ "$XBUDDY_SIGNED" == "true" ]]; then
+            signed_flag="--signed"
+          else
+            unset DSH_DESKTOP_MACOS_ENV_FILE
+          fi
+          oss_flag="--no-oss"
+          if [[ "$XBUDDY_UPLOAD_OSS" == "true" ]]; then
+            oss_flag="--oss"
+          fi
+          pnpm build \
+            --app desktop \
+            --brand "$XBUDDY_BRAND" \
+            --mode "$XBUDDY_MODE" \
+            --target "$XBUDDY_TARGET" \
+            "$signed_flag" \
+            "$oss_flag" \
+            --build-version "$XBUDDY_VERSION" \
+            -y
+
+      - name: Build Windows package
+        if: matrix.platform == 'windows'
+        env:
+          XBUDDY_DOWNLOAD_URL_FILE: ${{ runner.temp }}/download-url/url.txt
+          ALIYUN_OSS_ACCESS_KEY_ID: ${{ secrets.ALIYUN_OSS_ACCESS_KEY_ID }}
+          ALIYUN_OSS_ACCESS_KEY_SECRET: ${{ secrets.ALIYUN_OSS_ACCESS_KEY_SECRET }}
+          ALIYUN_OSS_BUCKET: ${{ vars.ALIYUN_OSS_BUCKET }}
+          ALIYUN_OSS_REGION: ${{ vars.ALIYUN_OSS_REGION }}
+          ALIYUN_OSS_ENDPOINT: ${{ vars.ALIYUN_OSS_ENDPOINT }}
+          ALIYUN_OSS_PREFIX: ${{ vars.ALIYUN_OSS_PREFIX }}
+          FEISHU_WEBHOOK_URL: ${{ secrets.FEISHU_WEBHOOK_URL }}
+        run: |
+          $signedFlag = if ($env:XBUDDY_SIGNED -eq 'true') { '--signed' } else { '--no-signed' }
+          $ossFlag = if ($env:XBUDDY_UPLOAD_OSS -eq 'true') { '--oss' } else { '--no-oss' }
+          pnpm build --app desktop --brand $env:XBUDDY_BRAND --mode $env:XBUDDY_MODE --target $env:XBUDDY_TARGET $signedFlag $ossFlag --build-version $env:XBUDDY_VERSION -y
+
+      - name: Save download URL for notification
+        if: inputs.upload_oss
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: download-url-${{ matrix.platform }}
+          path: ${{ runner.temp }}/download-url/url.txt
+          retention-days: 1
+          if-no-files-found: error
+
+      # 只上传安装包本身且不打 zip，下载即得 .dmg/.exe；产物名就是文件名
+      - name: Upload installer
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          path: build/dist/${{ inputs.brand }}/desktop/${{ inputs.mode }}/${{ matrix.directory }}/*.${{ matrix.installer }}
+          archive: false
+          if-no-files-found: error
+
+      - name: Clean up macOS signing config
+        if: always() && matrix.platform == 'macos' && steps.macos_signing.outputs.dir != ''
+        shell: bash
+        env:
+          MACOS_SIGNING_DIR: ${{ steps.macos_signing.outputs.dir }}
+        run: rm -rf -- "$MACOS_SIGNING_DIR"
+
+  notify:
+    name: Notify
+    needs: [validate, build]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+    steps:
+      - name: Send Feishu notification
+        shell: bash
+        env:
+          FEISHU_WEBHOOK_URL: ${{ secrets.FEISHU_WEBHOOK_URL }}
+          GH_TOKEN: ${{ github.token }}
+          XBUDDY_BRAND: ${{ inputs.brand }}
+          XBUDDY_MODE: ${{ inputs.mode }}
+          XBUDDY_VERSION: ${{ needs.validate.outputs.version }}
+          XBUDDY_PLATFORM: ${{ inputs.platform }}
+          XBUDDY_REF: ${{ inputs.xbuddy_ref }}
+          XBUDDY_ENGINE_REF: ${{ inputs.engine_ref }}
+          XBUDDY_MACOS_SIGNED: ${{ inputs.macos_signed }}
+          XBUDDY_WINDOWS_SIGNED: ${{ inputs.windows_signed }}
+          XBUDDY_UPLOAD_OSS: ${{ inputs.upload_oss }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${FEISHU_WEBHOOK_URL:-}" ]]; then
+            echo "::warning::未配置 FEISHU_WEBHOOK_URL，跳过飞书通知"
+            exit 0
+          fi
+          jobs="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/attempts/${GITHUB_RUN_ATTEMPT}/jobs" --paginate \
+            -q '.jobs[] | select(.name != "Notify") | "\(.conclusion // .status)\t\(.name)"')"
+          # 勾选上传 OSS 时才附带各平台安装包地址，否则只给详情链接
+          declare -A urls=()
+          url_dir="$(mktemp -d)"
+          trap 'rm -rf -- "$url_dir"' EXIT
+          if [[ "$XBUDDY_UPLOAD_OSS" == true ]] && gh run download "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" -p 'download-url-*' -D "$url_dir" 2>/dev/null; then
+            while IFS=$'\t' read -r label url; do
+              [[ -n "${url:-}" ]] && urls["$label"]+="${url}"$'\n'
+            done < <(cat "$url_dir"/*/url.txt)
+          fi
+          lines=""
+          while IFS=$'\t' read -r conclusion name; do
+            case "$conclusion" in
+              success) icon="✅" ;; failure) icon="❌" ;; cancelled) icon="⚪" ;; skipped) icon="⏭️" ;; *) icon="❔" ;;
+            esac
+            lines+="${icon} ${name}"$'\n'
+            if [[ "$conclusion" == success && -n "${urls[$name]:-}" ]]; then lines+="${urls[$name]}"; fi
+          done <<< "$jobs"
+          if grep -q $'^failure\t' <<< "$jobs"; then title="❌ XBuddy 桌面端打包失败"
+          elif grep -qv $'^\(success\|skipped\)\t' <<< "$jobs"; then title="⚪ XBuddy 桌面端打包已取消"
+          else title="✅ XBuddy 桌面端打包成功"
+          fi
+          version_line=""
+          if [[ -n "${XBUDDY_VERSION:-}" ]]; then
+            version_line="版本：${XBUDDY_VERSION}"$'\n'
+          fi
+          sign_parts=()
+          if [[ "$XBUDDY_PLATFORM" == "all" || "$XBUDDY_PLATFORM" == "macos" ]]; then
+            if [[ "$XBUDDY_MACOS_SIGNED" == "true" ]]; then sign_parts+=("macOS=签名"); else sign_parts+=("macOS=无签名"); fi
+          fi
+          if [[ "$XBUDDY_PLATFORM" == "all" || "$XBUDDY_PLATFORM" == "windows" ]]; then
+            if [[ "$XBUDDY_WINDOWS_SIGNED" == "true" ]]; then sign_parts+=("Windows=签名"); else sign_parts+=("Windows=无签名"); fi
+          fi
+          sign_line="${sign_parts[0]:-}"
+          if (( ${#sign_parts[@]} > 1 )); then sign_line+=" / ${sign_parts[1]}"; fi
+          text="${title}
+          品牌：${XBUDDY_BRAND}
+          环境：${XBUDDY_MODE}
+          ${version_line}平台：${XBUDDY_PLATFORM}（${sign_line}）
+          XBuddy：${XBUDDY_REF}
+          DSH：${XBUDDY_ENGINE_REF}
+          ${lines}详情：${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          text="$(sed -E 's/^[[:space:]]+//' <<< "$text")"
+          echo "$text"
+          response="$(jq -n --arg text "$text" '{msg_type: "text", content: {text: $text}}' \
+            | curl -fsS -X POST -H 'Content-Type: application/json' --data-binary @- "$FEISHU_WEBHOOK_URL")"
+          if [[ "$(jq -r '.code // .StatusCode // 0' <<< "$response")" != "0" ]]; then
+            echo "::error::飞书通知发送失败: $response"
+            exit 1
+          fi
