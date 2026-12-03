@@ -495,33 +495,27 @@ jobs:
           const env = { ...process.env }
           if (!env.DSH_DESKTOP_MACOS_ENV_FILE) delete env.DSH_DESKTOP_MACOS_ENV_FILE
           const errors = await collectPreflightErrors([
-            {
-              label: '业务 Profile 与第三方补丁',
-              run: async () => {
-                await resolveProfile({
-                  root: process.cwd(),
-                  brand: process.env.XBUDDY_BRAND,
-                  target: 'desktop',
-                  mode: process.env.XBUDDY_MODE,
-                  platform: process.platform,
-                  arch: process.arch,
-                  env,
-                })
-                return []
-              },
+            async () => {
+              await resolveProfile({
+                root: process.cwd(),
+                brand: process.env.XBUDDY_BRAND,
+                target: 'desktop',
+                mode: process.env.XBUDDY_MODE,
+                platform: process.platform,
+                arch: process.arch,
+                env,
+              })
+              return []
             },
-            {
-              label: '引擎配置与工具链',
-              run: () =>
-                runEngineDesktopCheck({
-                  root: process.cwd(),
-                  target: process.env.XBUDDY_TARGET,
-                  signed: process.env.XBUDDY_SIGNED === 'true',
-                  env,
-                  engineDir: resolve('dsh'),
-                  buildVersion: process.env.XBUDDY_VERSION,
-                }),
-            },
+            () =>
+              runEngineDesktopCheck({
+                root: process.cwd(),
+                target: process.env.XBUDDY_TARGET,
+                signed: process.env.XBUDDY_SIGNED === 'true',
+                env,
+                engineDir: resolve('dsh'),
+                buildVersion: process.env.XBUDDY_VERSION,
+              }),
           ])
           if (errors.length > 0) {
             console.error(`前置预检未通过（共 ${errors.length} 项）：`)
