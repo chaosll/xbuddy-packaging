@@ -673,6 +673,10 @@ jobs:
           fi
           lines=""
           while IFS=$'\t' read -r conclusion name; do
+            if [[ "$name" == "Validate brand and mode" ]]; then
+              [[ "$conclusion" == "success" ]] && continue
+              name="前置校验"
+            fi
             case "$conclusion" in
               success) icon="✅" ;; failure) icon="❌" ;; cancelled) icon="⚪" ;; skipped) icon="⏭️" ;; *) icon="❔" ;;
             esac
