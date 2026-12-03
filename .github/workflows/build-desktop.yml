@@ -427,6 +427,28 @@ jobs:
             }
           }
 
+      - name: Get pnpm store directory
+        id: pnpm_cache
+        run: |
+          $storePath = (pnpm store path --silent).Trim()
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "STORE_PATH=$storePath" -Encoding utf8NoBOM
+
+      - name: Cache pnpm store
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.pnpm_cache.outputs.STORE_PATH }}
+          key: ${{ runner.os }}-${{ matrix.target }}-pnpm-store-${{ hashFiles('pnpm-lock.yaml', 'dsh/pnpm-lock.yaml') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ matrix.target }}-pnpm-store-
+
+      - name: Cache desktop package downloads
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: build/cache/desktop-package
+          key: ${{ runner.os }}-${{ matrix.target }}-desktop-package-${{ hashFiles('dsh/pnpm-lock.yaml', 'dsh/apps/desktop/package.json') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ matrix.target }}-desktop-package-
+
       - name: Install dependencies
         run: |
           pnpm install --frozen-lockfile && pnpm --dir dsh install --frozen-lockfile
