@@ -188,6 +188,53 @@ jobs:
           NODE
           echo "校验通过: brand=$XBUDDY_BRAND mode=$XBUDDY_MODE platform=$XBUDDY_PLATFORM version=$version macos_signed=$XBUDDY_MACOS_SIGNED windows_signed=$XBUDDY_WINDOWS_SIGNED"
 
+      - name: Validate plugin manifests and third-party patches
+        if: steps.prepare.outcome == 'success'
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --input-type=module <<'NODE'
+          import { createHash } from 'node:crypto'
+          import { existsSync, readdirSync, readFileSync } from 'node:fs'
+          import { join, resolve } from 'node:path'
+          import { readPluginManifest } from './scripts/profile.ts'
+
+          const errors = []
+          const internalDir = resolve('plugins/internal')
+          for (const entry of readdirSync(internalDir, { withFileTypes: true })) {
+            if (!entry.isDirectory()) continue
+            try {
+              await readPluginManifest(join(internalDir, entry.name, 'package.json'))
+            } catch (error) {
+              errors.push(error instanceof Error ? error.message : String(error))
+            }
+          }
+
+          const thirdPartyDir = resolve('plugins/thirdParty')
+          const manifestPath = join(thirdPartyDir, 'manifest.json')
+          const governance = JSON.parse(readFileSync(manifestPath, 'utf8'))
+          for (const entry of governance.plugins ?? []) {
+            if (!entry?.patch?.file) continue
+            const patchPath = resolve(thirdPartyDir, entry.patch.file)
+            if (!existsSync(patchPath)) {
+              errors.push(`第三方插件 ${entry.name} 缺少补丁文件 ${entry.patch.file}`)
+              continue
+            }
+            const normalized = readFileSync(patchPath, 'utf8').replaceAll('\r\n', '\n')
+            const actualSha = createHash('sha256').update(normalized).digest('hex')
+            if (actualSha !== entry.patch.sha256) {
+              errors.push(`第三方插件 ${entry.name} 补丁校验和不匹配：期望 ${entry.patch.sha256}，实际 ${actualSha}`)
+            }
+          }
+
+          if (errors.length > 0) {
+            console.error(`插件与补丁预检未通过（共 ${errors.length} 项）：`)
+            for (const error of errors) console.error(`  - ${error}`)
+            process.exit(1)
+          }
+          console.log('✓ 插件清单（精确 engines.dsh）与第三方补丁校验通过')
+          NODE
+
       - name: Validate macOS signing certificate and settings
         if: steps.prepare.outcome == 'success' && steps.prepare.outputs.has_macos_signed == 'true'
         shell: bash
@@ -435,7 +482,7 @@ jobs:
           echo "config=$config" >> "$GITHUB_OUTPUT"
           trap - EXIT
 
-      - name: Preflight engine configuration and toolchain
+      - name: Preflight profile, engine configuration, and toolchain
         env:
           DSH_DESKTOP_MACOS_ENV_FILE: ${{ steps.macos_signing.outputs.config }}
         run: |
@@ -443,22 +490,45 @@ jobs:
           @'
           import { resolve } from 'node:path'
           import { pathToFileURL } from 'node:url'
-          const { runEngineDesktopCheck } = await import(pathToFileURL(resolve('scripts/preflight.ts')).href)
+          const { collectPreflightErrors, runEngineDesktopCheck } = await import(pathToFileURL(resolve('scripts/preflight.ts')).href)
+          const { resolveProfile } = await import(pathToFileURL(resolve('scripts/profile.ts')).href)
           const env = { ...process.env }
           if (!env.DSH_DESKTOP_MACOS_ENV_FILE) delete env.DSH_DESKTOP_MACOS_ENV_FILE
-          const errors = await runEngineDesktopCheck({
-            root: process.cwd(),
-            target: process.env.XBUDDY_TARGET,
-            signed: process.env.XBUDDY_SIGNED === 'true',
-            env,
-            engineDir: resolve('dsh'),
-            buildVersion: process.env.XBUDDY_VERSION,
-          })
+          const errors = await collectPreflightErrors([
+            {
+              label: '业务 Profile 与第三方补丁',
+              run: async () => {
+                await resolveProfile({
+                  root: process.cwd(),
+                  brand: process.env.XBUDDY_BRAND,
+                  target: 'desktop',
+                  mode: process.env.XBUDDY_MODE,
+                  platform: process.platform,
+                  arch: process.arch,
+                  env,
+                })
+                return []
+              },
+            },
+            {
+              label: '引擎配置与工具链',
+              run: () =>
+                runEngineDesktopCheck({
+                  root: process.cwd(),
+                  target: process.env.XBUDDY_TARGET,
+                  signed: process.env.XBUDDY_SIGNED === 'true',
+                  env,
+                  engineDir: resolve('dsh'),
+                  buildVersion: process.env.XBUDDY_VERSION,
+                }),
+            },
+          ])
           if (errors.length > 0) {
+            console.error(`前置预检未通过（共 ${errors.length} 项）：`)
             for (const error of errors) console.error(`✗ ${error}`)
             process.exit(1)
           }
-          console.log(`✓ 引擎预检通过: target=${process.env.XBUDDY_TARGET} signed=${process.env.XBUDDY_SIGNED} version=${process.env.XBUDDY_VERSION}`)
+          console.log(`✓ Profile 与引擎预检全部通过: brand=${process.env.XBUDDY_BRAND} mode=${process.env.XBUDDY_MODE} target=${process.env.XBUDDY_TARGET} signed=${process.env.XBUDDY_SIGNED} version=${process.env.XBUDDY_VERSION}`)
           '@ | Set-Content -LiteralPath $script -Encoding utf8
           try {
             pnpm exec node $script
