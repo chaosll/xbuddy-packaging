@@ -301,7 +301,6 @@ jobs:
       XBUDDY_PLATFORM: ${{ matrix.platform }}
       XBUDDY_SIGNED: ${{ matrix.signed }}
       XBUDDY_VERSION: ${{ needs.validate.outputs.version }}
-      XBUDDY_UPLOAD_OSS: ${{ inputs.upload_oss }}
       npm_config_fetch_timeout: '1200000'
       DSH_RESOURCE_DOWNLOAD_TIMEOUT_MS: '1200000'
     steps:
@@ -561,14 +560,6 @@ jobs:
         shell: bash
         env:
           DSH_DESKTOP_MACOS_ENV_FILE: ${{ steps.macos_signing.outputs.config }}
-          XBUDDY_DOWNLOAD_URL_FILE: ${{ runner.temp }}/download-url/url.txt
-          ALIYUN_OSS_ACCESS_KEY_ID: ${{ secrets.ALIYUN_OSS_ACCESS_KEY_ID }}
-          ALIYUN_OSS_ACCESS_KEY_SECRET: ${{ secrets.ALIYUN_OSS_ACCESS_KEY_SECRET }}
-          ALIYUN_OSS_BUCKET: ${{ vars.ALIYUN_OSS_BUCKET }}
-          ALIYUN_OSS_REGION: ${{ vars.ALIYUN_OSS_REGION }}
-          ALIYUN_OSS_ENDPOINT: ${{ vars.ALIYUN_OSS_ENDPOINT }}
-          ALIYUN_OSS_PREFIX: ${{ vars.ALIYUN_OSS_PREFIX }}
-          FEISHU_WEBHOOK_URL: ${{ secrets.FEISHU_WEBHOOK_URL }}
         run: |
           set -euo pipefail
           signed_flag="--no-signed"
@@ -577,44 +568,21 @@ jobs:
           else
             unset DSH_DESKTOP_MACOS_ENV_FILE
           fi
-          oss_flag="--no-oss"
-          if [[ "$XBUDDY_UPLOAD_OSS" == "true" ]]; then
-            oss_flag="--oss"
-          fi
           pnpm build \
             --app desktop \
             --brand "$XBUDDY_BRAND" \
             --mode "$XBUDDY_MODE" \
             --target "$XBUDDY_TARGET" \
             "$signed_flag" \
-            "$oss_flag" \
+            --no-oss \
             --build-version "$XBUDDY_VERSION" \
             -y
 
       - name: Build Windows package
         if: matrix.platform == 'windows'
-        env:
-          XBUDDY_DOWNLOAD_URL_FILE: ${{ runner.temp }}/download-url/url.txt
-          ALIYUN_OSS_ACCESS_KEY_ID: ${{ secrets.ALIYUN_OSS_ACCESS_KEY_ID }}
-          ALIYUN_OSS_ACCESS_KEY_SECRET: ${{ secrets.ALIYUN_OSS_ACCESS_KEY_SECRET }}
-          ALIYUN_OSS_BUCKET: ${{ vars.ALIYUN_OSS_BUCKET }}
-          ALIYUN_OSS_REGION: ${{ vars.ALIYUN_OSS_REGION }}
-          ALIYUN_OSS_ENDPOINT: ${{ vars.ALIYUN_OSS_ENDPOINT }}
-          ALIYUN_OSS_PREFIX: ${{ vars.ALIYUN_OSS_PREFIX }}
-          FEISHU_WEBHOOK_URL: ${{ secrets.FEISHU_WEBHOOK_URL }}
         run: |
           $signedFlag = if ($env:XBUDDY_SIGNED -eq 'true') { '--signed' } else { '--no-signed' }
-          $ossFlag = if ($env:XBUDDY_UPLOAD_OSS -eq 'true') { '--oss' } else { '--no-oss' }
-          pnpm build --app desktop --brand $env:XBUDDY_BRAND --mode $env:XBUDDY_MODE --target $env:XBUDDY_TARGET $signedFlag $ossFlag --build-version $env:XBUDDY_VERSION -y
-
-      - name: Save download URL for notification
-        if: inputs.upload_oss
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: download-url-${{ matrix.platform }}
-          path: ${{ runner.temp }}/download-url/url.txt
-          retention-days: 1
-          if-no-files-found: error
+          pnpm build --app desktop --brand $env:XBUDDY_BRAND --mode $env:XBUDDY_MODE --target $env:XBUDDY_TARGET $signedFlag --no-oss --build-version $env:XBUDDY_VERSION -y
 
       # 只上传安装包本身且不打 zip，下载即得 .dmg/.exe；产物名就是文件名
       - name: Upload installer
@@ -622,6 +590,19 @@ jobs:
         with:
           path: build/dist/${{ inputs.brand }}/desktop/${{ inputs.mode }}/${{ matrix.directory }}/*.${{ matrix.installer }}
           archive: false
+          overwrite: true
+          if-no-files-found: error
+
+      # 暂存完整发布目录供独立 OSS 上传 Job 消费；失败时点 Re-run failed jobs 可跳过重打包
+      - name: Upload release bundle for OSS
+        if: inputs.upload_oss
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: desktop-release-${{ matrix.platform }}
+          path: build/dist/${{ inputs.brand }}/desktop/${{ inputs.mode }}/${{ matrix.directory }}
+          compression-level: 0
+          retention-days: 3
+          overwrite: true
           if-no-files-found: error
 
       - name: Clean up macOS signing config
@@ -631,9 +612,121 @@ jobs:
           MACOS_SIGNING_DIR: ${{ steps.macos_signing.outputs.dir }}
         run: rm -rf -- "$MACOS_SIGNING_DIR"
 
+  upload_oss:
+    name: OSS 上传 - ${{ matrix.label }}
+    needs: [validate, build]
+    if: inputs.upload_oss
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.validate.outputs.matrix) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - name: Set up Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: '24'
+
+      - name: Check out XBuddy from Yunxiao
+        shell: bash
+        env:
+          REPO_URL: ${{ vars.YUNXIAO_XBUDDY_REPO_URL }}
+          REPO_REF: ${{ inputs.xbuddy_ref }}
+          REPO_TOKEN: ${{ secrets.YUNXIAO_GIT_TOKEN }}
+        run: |
+          set -euo pipefail
+          node --input-type=module <<'NODE'
+          import { execFileSync } from 'node:child_process'
+          const repoUrl = process.env.REPO_URL?.trim()
+          const ref = process.env.REPO_REF?.trim()
+          const token = process.env.REPO_TOKEN?.trim()
+          if (!repoUrl || !ref || !token) throw new Error('缺少云效拉取所需配置')
+          const basic = Buffer.from(`oauth2:${token}`, 'utf8').toString('base64')
+          const authHeader = `Authorization: Basic ${basic}`
+          console.log(`::add-mask::${basic}`)
+          console.log(`::add-mask::${authHeader}`)
+          const git = (args) =>
+            execFileSync('git', args, {
+              stdio: 'inherit',
+              env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+            })
+          git(['init', '.'])
+          git(['remote', 'add', 'origin', repoUrl])
+          try {
+            git(['-c', `http.extraHeader=${authHeader}`, 'fetch', '--no-tags', '--depth=1', 'origin', ref])
+            git(['checkout', '--detach', 'FETCH_HEAD'])
+          } catch {
+            if (!/^[0-9a-f]{7,40}$/i.test(ref)) {
+              throw new Error(`无法从云效拉取 xbuddy 引用: ${ref}`)
+            }
+            try {
+              git(['-c', `http.extraHeader=${authHeader}`, 'fetch', '--no-tags', 'origin'])
+              git(['checkout', '--detach', ref])
+            } catch {
+              throw new Error(`无法从云效检出 xbuddy 提交: ${ref}`)
+            }
+          }
+          const head = execFileSync('git', ['rev-parse', '--short', 'HEAD'], { encoding: 'utf8' }).trim()
+          console.log(`✓ 已检出 XBuddy: ref=${ref} commit=${head}`)
+          NODE
+
+      - name: Install js-yaml for manifest rewrite
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/oss-deps"
+          npm install --prefix "$RUNNER_TEMP/oss-deps" --no-save --no-audit --no-fund js-yaml@4
+
+      - name: Download release bundle
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: desktop-release-${{ matrix.platform }}
+          path: ${{ runner.temp }}/release-bundle
+
+      - name: Upload artifacts to Aliyun OSS
+        shell: bash
+        env:
+          NODE_PATH: ${{ runner.temp }}/oss-deps/node_modules
+          ALIYUN_OSS_ACCESS_KEY_ID: ${{ secrets.ALIYUN_OSS_ACCESS_KEY_ID }}
+          ALIYUN_OSS_ACCESS_KEY_SECRET: ${{ secrets.ALIYUN_OSS_ACCESS_KEY_SECRET }}
+          ALIYUN_OSS_BUCKET: ${{ vars.ALIYUN_OSS_BUCKET }}
+          ALIYUN_OSS_REGION: ${{ vars.ALIYUN_OSS_REGION }}
+          ALIYUN_OSS_ENDPOINT: ${{ vars.ALIYUN_OSS_ENDPOINT }}
+          ALIYUN_OSS_PREFIX: ${{ vars.ALIYUN_OSS_PREFIX }}
+          XBUDDY_BRAND: ${{ inputs.brand }}
+          XBUDDY_MODE: ${{ inputs.mode }}
+          XBUDDY_TARGET: ${{ matrix.target }}
+          XBUDDY_VERSION: ${{ needs.validate.outputs.version }}
+          XBUDDY_LABEL: OSS 上传 - ${{ matrix.label }}
+        run: |
+          set -euo pipefail
+          args=(
+            --artifact-dir "$RUNNER_TEMP/release-bundle"
+            --brand "$XBUDDY_BRAND"
+            --mode "$XBUDDY_MODE"
+            --target "$XBUDDY_TARGET"
+            --version "$XBUDDY_VERSION"
+            --label "$XBUDDY_LABEL"
+            --cache-dir "$RUNNER_TEMP/ossutil-cache"
+            --url-output-file "$RUNNER_TEMP/download-url/url.txt"
+          )
+          if (( ${GITHUB_RUN_ATTEMPT:-1} > 1 )); then
+            args+=(--resume)
+          fi
+          node scripts/oss.ts upload "${args[@]}"
+
+      - name: Save download URL for notification
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: download-url-${{ matrix.platform }}
+          path: ${{ runner.temp }}/download-url/url.txt
+          retention-days: 3
+          overwrite: true
+          if-no-files-found: error
+
   notify:
     name: Notify
-    needs: [validate, build]
+    needs: [validate, build, upload_oss]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -667,15 +760,32 @@ jobs:
           url_dir="$(mktemp -d)"
           trap 'rm -rf -- "$url_dir"' EXIT
           if [[ "$XBUDDY_UPLOAD_OSS" == true ]] && gh run download "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" -p 'download-url-*' -D "$url_dir" 2>/dev/null; then
-            while IFS=$'\t' read -r label url; do
-              [[ -n "${url:-}" ]] && urls["$label"]+="${url}"$'\n'
-            done < <(cat "$url_dir"/*/url.txt)
+            shopt -s nullglob
+            url_files=("$url_dir"/*/url.txt "$url_dir"/url.txt)
+            shopt -u nullglob
+            if (( ${#url_files[@]} > 0 )); then
+              while IFS=$'\t' read -r label url; do
+                [[ -n "${url:-}" ]] && urls["$label"]+="${url}"$'\n'
+              done < <(cat "${url_files[@]}")
+            fi
           fi
+          has_build_failure=0
+          has_oss_failure=0
+          has_non_success=0
           lines=""
           while IFS=$'\t' read -r conclusion name; do
+            [[ -z "${name:-}" ]] && continue
             if [[ "$name" == "Validate brand and mode" ]]; then
               [[ "$conclusion" == "success" ]] && continue
               name="前置校验"
+            fi
+            if [[ "$name" == "OSS 上传 - "* && "$conclusion" == "skipped" ]]; then
+              continue
+            fi
+            if [[ "$conclusion" == "failure" ]]; then
+              if [[ "$name" == "OSS 上传 - "* ]]; then has_oss_failure=1; else has_build_failure=1; fi
+            elif [[ "$conclusion" != "success" && "$conclusion" != "skipped" ]]; then
+              has_non_success=1
             fi
             case "$conclusion" in
               success) icon="✅" ;; failure) icon="❌" ;; cancelled) icon="⚪" ;; skipped) icon="⏭️" ;; *) icon="❔" ;;
@@ -683,9 +793,16 @@ jobs:
             lines+="${icon} ${name}"$'\n'
             if [[ "$conclusion" == success && -n "${urls[$name]:-}" ]]; then lines+="${urls[$name]}"; fi
           done <<< "$jobs"
-          if grep -q $'^failure\t' <<< "$jobs"; then title="❌ XBuddy 桌面端打包失败"
-          elif grep -qv $'^\(success\|skipped\)\t' <<< "$jobs"; then title="⚪ XBuddy 桌面端打包已取消"
-          else title="✅ XBuddy 桌面端打包成功"
+          retry_tip=""
+          if (( has_build_failure )); then
+            title="❌ XBuddy 桌面端打包失败"
+          elif (( has_oss_failure )); then
+            title="⚠️ XBuddy 桌面端打包成功，OSS 上传失败"
+            retry_tip="提示：安装包已保存在 GitHub Artifacts，可在详情页点击「Re-run failed jobs」仅重跑失败的 OSS 上传"$'\n'
+          elif (( has_non_success )); then
+            title="⚪ XBuddy 桌面端打包已取消"
+          else
+            title="✅ XBuddy 桌面端打包成功"
           fi
           version_line=""
           if [[ -n "${XBUDDY_VERSION:-}" ]]; then
@@ -706,7 +823,7 @@ jobs:
           ${version_line}平台：${XBUDDY_PLATFORM}（${sign_line}）
           XBuddy：${XBUDDY_REF}
           DSH：${XBUDDY_ENGINE_REF}
-          ${lines}详情：${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          ${lines}${retry_tip}详情：${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
           text="$(sed -E 's/^[[:space:]]+//' <<< "$text")"
           echo "$text"
           response="$(jq -n --arg text "$text" '{msg_type: "text", content: {text: $text}}' \
