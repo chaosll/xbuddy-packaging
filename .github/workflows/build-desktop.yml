@@ -36,6 +36,10 @@ on:
         description: 是否将打包产物上传到阿里云 OSS
         type: boolean
         default: true
+      sync_legacy_feeds:
+        description: 是否同步更新历史兼容自动更新源（仅 prod 生效，无签名 macOS 自动拦截，Windows 放行无签名）
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -135,105 +139,20 @@ jobs:
           XBUDDY_WINDOWS_SIGNED: ${{ inputs.windows_signed }}
         run: |
           set -euo pipefail
-          if [[ ! "$XBUDDY_BRAND" =~ ^[a-z0-9][a-z0-9_-]*$ || "$XBUDDY_BRAND" == "_default" ]]; then
-            echo "::error::无效的品牌名: $XBUDDY_BRAND"
-            exit 1
-          fi
-          if [[ ! -f "brand/$XBUDDY_BRAND/brand.json" ]]; then
-            echo "::error::品牌不存在，缺少 brand/$XBUDDY_BRAND/brand.json"
-            exit 1
-          fi
-          if [[ ! "$XBUDDY_MODE" =~ ^[a-z0-9]+(-[a-z0-9]+)*$ || "$XBUDDY_MODE" == "base" || "$XBUDDY_MODE" == "local" ]]; then
-            echo "::error::无效的环境名: $XBUDDY_MODE"
-            exit 1
-          fi
-          if [[ ! -f "brand/$XBUDDY_BRAND/.env.$XBUDDY_MODE" ]]; then
-            echo "::error::环境不存在，缺少 brand/$XBUDDY_BRAND/.env.$XBUDDY_MODE"
-            exit 1
-          fi
-          version="$(node scripts/version.ts --mode "$XBUDDY_MODE")"
-          if [[ -z "$version" ]]; then
-            echo "::error::无法计算构建版本号"
-            exit 1
-          fi
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-          node --input-type=module <<'NODE' >> "$GITHUB_OUTPUT"
-          const targets = [
-            {
-              platform: 'macos',
-              label: 'macOS arm64',
-              runner: 'macos-15',
-              target: 'mac:arm64',
-              installer: 'dmg',
-              directory: 'darwin-arm64',
-              signed: process.env.XBUDDY_MACOS_SIGNED === 'true',
-            },
-            {
-              platform: 'windows',
-              label: 'Windows x64',
-              runner: 'windows-latest',
-              target: 'win:x64',
-              installer: 'exe',
-              directory: 'win32-x64',
-              signed: process.env.XBUDDY_WINDOWS_SIGNED === 'true',
-            },
-          ]
-          const selected = targets.filter(
-            item => process.env.XBUDDY_PLATFORM === 'all' || process.env.XBUDDY_PLATFORM === item.platform,
-          )
-          if (!selected.length) throw new Error(`不支持的平台选项: ${process.env.XBUDDY_PLATFORM}`)
-          console.log(`matrix=${JSON.stringify({ include: selected })}`)
-          console.log(`has_macos_signed=${selected.some(item => item.platform === 'macos' && item.signed)}`)
-          console.log(`oss_targets=${selected.map(item => item.target.replace(':', '-')).join(',')}`)
-          NODE
-          echo "校验通过: brand=$XBUDDY_BRAND mode=$XBUDDY_MODE platform=$XBUDDY_PLATFORM version=$version macos_signed=$XBUDDY_MACOS_SIGNED windows_signed=$XBUDDY_WINDOWS_SIGNED"
+          node scripts/ci-preflight.ts prepare-matrix \
+            --brand "$XBUDDY_BRAND" \
+            --mode "$XBUDDY_MODE" \
+            --platform "$XBUDDY_PLATFORM" \
+            --macos-signed "$XBUDDY_MACOS_SIGNED" \
+            --windows-signed "$XBUDDY_WINDOWS_SIGNED" \
+            --github-output "$GITHUB_OUTPUT"
 
       - name: Validate plugin manifests and third-party patches
         if: steps.prepare.outcome == 'success'
         shell: bash
         run: |
           set -euo pipefail
-          node --input-type=module <<'NODE'
-          import { createHash } from 'node:crypto'
-          import { existsSync, readdirSync, readFileSync } from 'node:fs'
-          import { join, resolve } from 'node:path'
-          import { readPluginManifest } from './scripts/profile.ts'
-
-          const errors = []
-          const internalDir = resolve('plugins/internal')
-          for (const entry of readdirSync(internalDir, { withFileTypes: true })) {
-            if (!entry.isDirectory()) continue
-            try {
-              await readPluginManifest(join(internalDir, entry.name, 'package.json'))
-            } catch (error) {
-              errors.push(error instanceof Error ? error.message : String(error))
-            }
-          }
-
-          const thirdPartyDir = resolve('plugins/thirdParty')
-          const manifestPath = join(thirdPartyDir, 'manifest.json')
-          const governance = JSON.parse(readFileSync(manifestPath, 'utf8'))
-          for (const entry of governance.plugins ?? []) {
-            if (!entry?.patch?.file) continue
-            const patchPath = resolve(thirdPartyDir, entry.patch.file)
-            if (!existsSync(patchPath)) {
-              errors.push(`第三方插件 ${entry.name} 缺少补丁文件 ${entry.patch.file}`)
-              continue
-            }
-            const normalized = readFileSync(patchPath, 'utf8').replaceAll('\r\n', '\n')
-            const actualSha = createHash('sha256').update(normalized).digest('hex')
-            if (actualSha !== entry.patch.sha256) {
-              errors.push(`第三方插件 ${entry.name} 补丁校验和不匹配：期望 ${entry.patch.sha256}，实际 ${actualSha}`)
-            }
-          }
-
-          if (errors.length > 0) {
-            console.error(`插件与补丁预检未通过（共 ${errors.length} 项）：`)
-            for (const error of errors) console.error(`  - ${error}`)
-            process.exit(1)
-          }
-          console.log('✓ 插件清单（精确 engines.dsh）与第三方补丁校验通过')
-          NODE
+          node scripts/ci-preflight.ts check-manifests
 
       - name: Validate macOS signing certificate and settings
         if: steps.prepare.outcome == 'success' && steps.prepare.outputs.has_macos_signed == 'true'
@@ -274,13 +193,25 @@ jobs:
           XBUDDY_MODE: ${{ inputs.mode }}
           XBUDDY_VERSION: ${{ steps.prepare.outputs.version }}
           XBUDDY_OSS_TARGETS: ${{ steps.prepare.outputs.oss_targets }}
+          XBUDDY_HAS_MACOS_SIGNED: ${{ steps.prepare.outputs.has_macos_signed }}
+          XBUDDY_SYNC_LEGACY_FEEDS: ${{ inputs.sync_legacy_feeds }}
         run: |
           set -euo pipefail
+          signed_flag="--no-signed"
+          if [[ "$XBUDDY_HAS_MACOS_SIGNED" == "true" ]]; then
+            signed_flag="--signed"
+          fi
+          legacy_flag="--no-sync-legacy-feeds"
+          if [[ "$XBUDDY_SYNC_LEGACY_FEEDS" == "true" ]]; then
+            legacy_flag="--sync-legacy-feeds"
+          fi
           node scripts/oss.ts preflight \
             --brand "$XBUDDY_BRAND" \
             --mode "$XBUDDY_MODE" \
             --targets "$XBUDDY_OSS_TARGETS" \
             --version "$XBUDDY_VERSION" \
+            "$signed_flag" \
+            "$legacy_flag" \
             --cache-dir "$RUNNER_TEMP/ossutil-cache"
 
   build:
@@ -507,50 +438,13 @@ jobs:
         env:
           DSH_DESKTOP_MACOS_ENV_FILE: ${{ steps.macos_signing.outputs.config }}
         run: |
-          $script = Join-Path $env:RUNNER_TEMP 'xbuddy-engine-check.mjs'
-          @'
-          import { resolve } from 'node:path'
-          import { pathToFileURL } from 'node:url'
-          const { collectPreflightErrors, runEngineDesktopCheck } = await import(pathToFileURL(resolve('scripts/preflight.ts')).href)
-          const { resolveProfile } = await import(pathToFileURL(resolve('scripts/profile.ts')).href)
-          const env = { ...process.env }
-          if (!env.DSH_DESKTOP_MACOS_ENV_FILE) delete env.DSH_DESKTOP_MACOS_ENV_FILE
-          const errors = await collectPreflightErrors([
-            async () => {
-              await resolveProfile({
-                root: process.cwd(),
-                brand: process.env.XBUDDY_BRAND,
-                target: 'desktop',
-                mode: process.env.XBUDDY_MODE,
-                platform: process.platform,
-                arch: process.arch,
-                env,
-              })
-              return []
-            },
-            () =>
-              runEngineDesktopCheck({
-                root: process.cwd(),
-                target: process.env.XBUDDY_TARGET,
-                signed: process.env.XBUDDY_SIGNED === 'true',
-                env,
-                engineDir: resolve('dsh'),
-                buildVersion: process.env.XBUDDY_VERSION,
-              }),
-          ])
-          if (errors.length > 0) {
-            console.error(`前置预检未通过（共 ${errors.length} 项）：`)
-            for (const error of errors) console.error(`✗ ${error}`)
-            process.exit(1)
-          }
-          console.log(`✓ Profile 与引擎预检全部通过: brand=${process.env.XBUDDY_BRAND} mode=${process.env.XBUDDY_MODE} target=${process.env.XBUDDY_TARGET} signed=${process.env.XBUDDY_SIGNED} version=${process.env.XBUDDY_VERSION}`)
-          '@ | Set-Content -LiteralPath $script -Encoding utf8
-          try {
-            pnpm exec node $script
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          } finally {
-            Remove-Item -LiteralPath $script -Force -ErrorAction SilentlyContinue
-          }
+          node scripts/ci-preflight.ts check-desktop `
+            --brand $env:XBUDDY_BRAND `
+            --mode $env:XBUDDY_MODE `
+            --target $env:XBUDDY_TARGET `
+            --signed $env:XBUDDY_SIGNED `
+            --version $env:XBUDDY_VERSION
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Build the engine
         run: pnpm sync
@@ -696,10 +590,20 @@ jobs:
           XBUDDY_BRAND: ${{ inputs.brand }}
           XBUDDY_MODE: ${{ inputs.mode }}
           XBUDDY_TARGET: ${{ matrix.target }}
+          XBUDDY_SIGNED: ${{ matrix.signed }}
+          XBUDDY_SYNC_LEGACY_FEEDS: ${{ inputs.sync_legacy_feeds }}
           XBUDDY_VERSION: ${{ needs.validate.outputs.version }}
           XBUDDY_LABEL: OSS 上传 - ${{ matrix.label }}
         run: |
           set -euo pipefail
+          signed_flag="--no-signed"
+          if [[ "$XBUDDY_SIGNED" == "true" ]]; then
+            signed_flag="--signed"
+          fi
+          legacy_flag="--no-sync-legacy-feeds"
+          if [[ "$XBUDDY_SYNC_LEGACY_FEEDS" == "true" ]]; then
+            legacy_flag="--sync-legacy-feeds"
+          fi
           args=(
             --artifact-dir "$RUNNER_TEMP/release-bundle"
             --brand "$XBUDDY_BRAND"
@@ -707,8 +611,11 @@ jobs:
             --target "$XBUDDY_TARGET"
             --version "$XBUDDY_VERSION"
             --label "$XBUDDY_LABEL"
+            "$signed_flag"
+            "$legacy_flag"
             --cache-dir "$RUNNER_TEMP/ossutil-cache"
             --url-output-file "$RUNNER_TEMP/download-url/url.txt"
+            --feed-output-file "$RUNNER_TEMP/download-url/feeds.txt"
           )
           if (( ${GITHUB_RUN_ATTEMPT:-1} > 1 )); then
             args+=(--resume)
@@ -719,7 +626,7 @@ jobs:
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: download-url-${{ matrix.platform }}
-          path: ${{ runner.temp }}/download-url/url.txt
+          path: ${{ runner.temp }}/download-url
           retention-days: 3
           overwrite: true
           if-no-files-found: error
@@ -747,6 +654,7 @@ jobs:
           XBUDDY_MACOS_SIGNED: ${{ inputs.macos_signed }}
           XBUDDY_WINDOWS_SIGNED: ${{ inputs.windows_signed }}
           XBUDDY_UPLOAD_OSS: ${{ inputs.upload_oss }}
+          XBUDDY_SYNC_LEGACY_FEEDS: ${{ inputs.sync_legacy_feeds }}
         run: |
           set -euo pipefail
           if [[ -z "${FEISHU_WEBHOOK_URL:-}" ]]; then
@@ -755,18 +663,31 @@ jobs:
           fi
           jobs="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/attempts/${GITHUB_RUN_ATTEMPT}/jobs" --paginate \
             -q '.jobs[] | select(.name != "Notify") | "\(.conclusion // .status)\t\(.name)"')"
-          # 勾选上传 OSS 时才附带各平台安装包地址，否则只给详情链接
+          # 勾选上传 OSS 时才附带各平台安装包地址及主/历史更新渠道明细，否则只给详情链接
           declare -A urls=()
+          declare -A primary_feeds=()
+          declare -A legacy_feeds=()
           url_dir="$(mktemp -d)"
           trap 'rm -rf -- "$url_dir"' EXIT
           if [[ "$XBUDDY_UPLOAD_OSS" == true ]] && gh run download "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" -p 'download-url-*' -D "$url_dir" 2>/dev/null; then
             shopt -s nullglob
             url_files=("$url_dir"/*/url.txt "$url_dir"/url.txt)
+            feed_files=("$url_dir"/*/feeds.txt "$url_dir"/feeds.txt)
             shopt -u nullglob
             if (( ${#url_files[@]} > 0 )); then
               while IFS=$'\t' read -r label url; do
                 [[ -n "${url:-}" ]] && urls["$label"]+="${url}"$'\n'
               done < <(cat "${url_files[@]}")
+            fi
+            if (( ${#feed_files[@]} > 0 )); then
+              while IFS=$'\t' read -r label kind url; do
+                [[ -z "${url:-}" ]] && continue
+                if [[ "$kind" == "primary" ]]; then
+                  primary_feeds["$label"]+="${url}"$'\n'
+                elif [[ "$kind" == "legacy" ]]; then
+                  legacy_feeds["$label"]+="${url}"$'\n'
+                fi
+              done < <(cat "${feed_files[@]}")
             fi
           fi
           has_build_failure=0
@@ -792,6 +713,12 @@ jobs:
             esac
             lines+="${icon} ${name}"$'\n'
             if [[ "$conclusion" == success && -n "${urls[$name]:-}" ]]; then lines+="${urls[$name]}"; fi
+            if [[ "$conclusion" == success && -n "${primary_feeds[$name]:-}" ]]; then
+              while IFS= read -r f; do [[ -n "$f" ]] && lines+="  主更新渠道：${f}"$'\n'; done <<< "${primary_feeds[$name]}"
+            fi
+            if [[ "$conclusion" == success && -n "${legacy_feeds[$name]:-}" ]]; then
+              while IFS= read -r f; do [[ -n "$f" ]] && lines+="  历史兼容更新渠道：${f}"$'\n'; done <<< "${legacy_feeds[$name]}"
+            fi
           done <<< "$jobs"
           retry_tip=""
           if (( has_build_failure )); then
