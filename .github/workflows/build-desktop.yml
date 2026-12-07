@@ -484,6 +484,7 @@ jobs:
         with:
           path: build/dist/${{ inputs.brand }}/desktop/${{ inputs.mode }}/${{ matrix.directory }}/*.${{ matrix.installer }}
           archive: false
+          retention-days: 1
           overwrite: true
           if-no-files-found: error
 
@@ -495,7 +496,7 @@ jobs:
           name: desktop-release-${{ matrix.platform }}
           path: build/dist/${{ inputs.brand }}/desktop/${{ inputs.mode }}/${{ matrix.directory }}
           compression-level: 0
-          retention-days: 3
+          retention-days: 1
           overwrite: true
           if-no-files-found: error
 
@@ -627,7 +628,7 @@ jobs:
         with:
           name: download-url-${{ matrix.platform }}
           path: ${{ runner.temp }}/download-url
-          retention-days: 3
+          retention-days: 1
           overwrite: true
           if-no-files-found: error
 
