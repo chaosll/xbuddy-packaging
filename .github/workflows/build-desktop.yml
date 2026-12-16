@@ -44,6 +44,10 @@ on:
         description: 正式发版时并发生成更新日志，写入更新清单并追加到 bkms-doc main 分支
         type: boolean
         default: true
+      breaking_update:
+        description: '是否为破坏性更新（开启后主更新源清单写入 breakingUpdate: true，客户端弹窗提示用户升级前备份数据）'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -744,6 +748,7 @@ jobs:
           XBUDDY_TARGET: ${{ matrix.target }}
           XBUDDY_SIGNED: ${{ matrix.signed }}
           XBUDDY_SYNC_LEGACY_FEEDS: ${{ inputs.sync_legacy_feeds }}
+          XBUDDY_BREAKING_UPDATE: ${{ inputs.breaking_update }}
           XBUDDY_VERSION: ${{ needs.validate.outputs.version }}
           XBUDDY_LABEL: OSS 上传 - ${{ matrix.label }}
         run: |
@@ -756,6 +761,10 @@ jobs:
           if [[ "$XBUDDY_SYNC_LEGACY_FEEDS" == "true" ]]; then
             legacy_flag="--sync-legacy-feeds"
           fi
+          breaking_flag="--no-breaking-update"
+          if [[ "$XBUDDY_BREAKING_UPDATE" == "true" ]]; then
+            breaking_flag="--breaking-update"
+          fi
           args=(
             --artifact-dir "$RUNNER_TEMP/release-bundle"
             --brand "$XBUDDY_BRAND"
@@ -765,6 +774,7 @@ jobs:
             --label "$XBUDDY_LABEL"
             "$signed_flag"
             "$legacy_flag"
+            "$breaking_flag"
             --cache-dir "$RUNNER_TEMP/ossutil-cache"
             --url-output-file "$RUNNER_TEMP/download-url/url.txt"
             --feed-output-file "$RUNNER_TEMP/download-url/feeds.txt"

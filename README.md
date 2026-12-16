@@ -18,6 +18,7 @@
 | `upload_oss` | `true` | 是否上传安装包与更新清单到阿里云 OSS |
 | `sync_legacy_feeds` | `true` | 是否同步更新历史兼容自动更新源（仅 `prod` 生效，无签名 macOS 自动拦截，Windows 放行无签名） |
 | `generate_release_notes` | `true` | 正式发版时并发生成更新日志，写入更新清单并追加到 `bkms-doc` `main` 分支（仅 `mode=prod` 且 `upload_oss=true` 时生效，全品牌适用） |
+| `breaking_update` | `false` | 是否为破坏性更新（主更新源清单始终写入 `breakingUpdate`，默认 `false`；开启后写入 `true`，客户端更新确认弹窗会提示用户升级前备份数据；历史兼容更新源不写入该字段） |
 
 ## 更新日志并发生成与失败补跑
 
