@@ -36,10 +36,6 @@ on:
         description: 是否将打包产物上传到阿里云 OSS
         type: boolean
         default: true
-      sync_legacy_feeds:
-        description: 是否同步更新历史兼容自动更新源（仅 xbuddy 品牌且 prod 生效，无签名 macOS 自动拦截，Windows 放行无签名）
-        type: boolean
-        default: true
       generate_release_notes:
         description: 正式发版时处理更新日志（仅 xbuddy 品牌缺失时调用 AI 自动生成并同步 bkms-doc；其他品牌仅复用 xbuddy 同版本，无则跳过）
         type: boolean
@@ -64,7 +60,7 @@ jobs:
       - name: Set up Node.js
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
-          node-version: '24'
+          node-version: '^24.22.3'
 
       - name: Validate Yunxiao and signing options
         shell: bash
@@ -202,16 +198,11 @@ jobs:
           XBUDDY_VERSION: ${{ steps.prepare.outputs.version }}
           XBUDDY_OSS_TARGETS: ${{ steps.prepare.outputs.oss_targets }}
           XBUDDY_HAS_MACOS_SIGNED: ${{ steps.prepare.outputs.has_macos_signed }}
-          XBUDDY_SYNC_LEGACY_FEEDS: ${{ inputs.sync_legacy_feeds }}
         run: |
           set -euo pipefail
           signed_flag="--no-signed"
           if [[ "$XBUDDY_HAS_MACOS_SIGNED" == "true" ]]; then
             signed_flag="--signed"
-          fi
-          legacy_flag="--no-sync-legacy-feeds"
-          if [[ "$XBUDDY_BRAND" == "xbuddy" && "$XBUDDY_SYNC_LEGACY_FEEDS" == "true" ]]; then
-            legacy_flag="--sync-legacy-feeds"
           fi
           node scripts/oss.ts preflight \
             --brand "$XBUDDY_BRAND" \
@@ -219,7 +210,6 @@ jobs:
             --targets "$XBUDDY_OSS_TARGETS" \
             --version "$XBUDDY_VERSION" \
             "$signed_flag" \
-            "$legacy_flag" \
             --cache-dir "$RUNNER_TEMP/ossutil-cache"
 
   build:
@@ -246,7 +236,7 @@ jobs:
       - name: Set up Node.js
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
-          node-version: '24'
+          node-version: '^24.22.3'
 
       - name: Check out XBuddy from Yunxiao
         shell: bash
@@ -350,6 +340,13 @@ jobs:
 
       - name: Set up pnpm
         uses: pnpm/action-setup@b307475762933b98ed359c036b0e51f26b63b74b # v5.0.0
+
+      # Windows CUA (cua-windows / cua-animations) targets net48 with C# 14 (<LangVersion>14.0), requiring .NET 10 SDK
+      - name: Set up .NET SDK
+        if: matrix.platform == 'windows'
+        uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1 # v5.4.0
+        with:
+          dotnet-version: '10.0.x'
 
       - name: Exclude build and temp paths from Windows Defender
         if: matrix.platform == 'windows'
@@ -558,7 +555,7 @@ jobs:
         if: steps.settings.outputs.should_run == 'true'
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
-          node-version: '24'
+          node-version: '^24.22.3'
 
       # xbuddy 品牌保留完整提交历史以按 --first-parent 定位上一版本号基准提交；其他品牌仅浅拉取脚本复用已有版本日志
       - name: Check out XBuddy from Yunxiao
@@ -701,7 +698,7 @@ jobs:
       - name: Set up Node.js
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
-          node-version: '24'
+          node-version: '^24.22.3'
 
       - name: Check out XBuddy from Yunxiao
         shell: bash
@@ -780,7 +777,6 @@ jobs:
           XBUDDY_MODE: ${{ inputs.mode }}
           XBUDDY_TARGET: ${{ matrix.target }}
           XBUDDY_SIGNED: ${{ matrix.signed }}
-          XBUDDY_SYNC_LEGACY_FEEDS: ${{ inputs.sync_legacy_feeds }}
           XBUDDY_BREAKING_UPDATE: ${{ inputs.breaking_update }}
           XBUDDY_VERSION: ${{ needs.validate.outputs.version }}
           XBUDDY_LABEL: OSS 上传 - ${{ matrix.label }}
@@ -789,10 +785,6 @@ jobs:
           signed_flag="--no-signed"
           if [[ "$XBUDDY_SIGNED" == "true" ]]; then
             signed_flag="--signed"
-          fi
-          legacy_flag="--no-sync-legacy-feeds"
-          if [[ "$XBUDDY_BRAND" == "xbuddy" && "$XBUDDY_SYNC_LEGACY_FEEDS" == "true" ]]; then
-            legacy_flag="--sync-legacy-feeds"
           fi
           breaking_flag="--no-breaking-update"
           if [[ "$XBUDDY_BREAKING_UPDATE" == "true" ]]; then
@@ -806,7 +798,6 @@ jobs:
             --version "$XBUDDY_VERSION"
             --label "$XBUDDY_LABEL"
             "$signed_flag"
-            "$legacy_flag"
             "$breaking_flag"
             --cache-dir "$RUNNER_TEMP/ossutil-cache"
             --url-output-file "$RUNNER_TEMP/download-url/url.txt"
@@ -839,7 +830,7 @@ jobs:
       - name: Set up Node.js
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
-          node-version: '24'
+          node-version: '^24.22.3'
 
       - name: Check out XBuddy from Yunxiao
         shell: bash
@@ -970,7 +961,6 @@ jobs:
           XBUDDY_MACOS_SIGNED: ${{ inputs.macos_signed }}
           XBUDDY_WINDOWS_SIGNED: ${{ inputs.windows_signed }}
           XBUDDY_UPLOAD_OSS: ${{ inputs.upload_oss }}
-          XBUDDY_SYNC_LEGACY_FEEDS: ${{ inputs.sync_legacy_feeds }}
           RELEASE_NOTES_RESULT: ${{ needs.generate_release_notes.result }}
           SYNC_BKMS_DOC_RESULT: ${{ needs.sync_bkms_doc.result }}
         run: |
@@ -981,10 +971,9 @@ jobs:
           fi
           jobs="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/attempts/${GITHUB_RUN_ATTEMPT}/jobs" --paginate \
             -q '.jobs[] | select(.name != "Notify") | "\(.conclusion // .status)\t\(.name)"')"
-          # 勾选上传 OSS 时才附带各平台安装包地址及主/历史更新渠道明细，否则只给详情链接
+          # 勾选上传 OSS 时才附带各平台安装包地址及主更新渠道明细，否则只给详情链接
           declare -A urls=()
           declare -A primary_feeds=()
-          declare -A legacy_feeds=()
           url_dir="$(mktemp -d)"
           trap 'rm -rf -- "$url_dir"' EXIT
           if [[ "$XBUDDY_UPLOAD_OSS" == true ]] && gh run download "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" -p 'download-url-*' -D "$url_dir" 2>/dev/null; then
@@ -1002,8 +991,6 @@ jobs:
                 [[ -z "${url:-}" ]] && continue
                 if [[ "$kind" == "primary" ]]; then
                   primary_feeds["$label"]+="${url}"$'\n'
-                elif [[ "$kind" == "legacy" ]]; then
-                  legacy_feeds["$label"]+="${url}"$'\n'
                 fi
               done < <(cat "${feed_files[@]}")
             fi
@@ -1036,9 +1023,6 @@ jobs:
             if [[ "$conclusion" == success && -n "${urls[$name]:-}" ]]; then lines+="${urls[$name]}"; fi
             if [[ "$conclusion" == success && -n "${primary_feeds[$name]:-}" ]]; then
               while IFS= read -r f; do [[ -n "$f" ]] && lines+="  主更新渠道：${f}"$'\n'; done <<< "${primary_feeds[$name]}"
-            fi
-            if [[ "$conclusion" == success && -n "${legacy_feeds[$name]:-}" ]]; then
-              while IFS= read -r f; do [[ -n "$f" ]] && lines+="  历史兼容更新渠道：${f}"$'\n'; done <<< "${legacy_feeds[$name]}"
             fi
           done <<< "$jobs"
           retry_tip=""

@@ -4,6 +4,8 @@
 
 本仓库零账号硬编码，可直接整体推送至其他 GitHub 私有仓库并按下方清单配置 Variables / Secrets 后启用。
 
+构建运行环境：各 Job 统一使用 Node.js `^24.22.3`；Windows 构建机（`windows-latest`）自动安装 `.NET 10.0.x SDK` 以编译 CUA 原生组件；macOS 构建机（`macos-26`）通过临时 `DSH_DESKTOP_MACOS_ENV_FILE` 统一完成主应用与 `<productName> Computer Use.app` 签名与公证。
+
 ## 手动触发参数（Actions → Build Desktop）
 
 | 参数 | 默认值 | 说明 |
@@ -16,9 +18,8 @@
 | `macos_signed` | `true` | macOS 是否打签名与公证包（关闭时跳过证书与公证检查） |
 | `windows_signed` | `false` | Windows 是否打签名包（当前托管 Runner 仅支持无签名，勾选会前置拦截提示） |
 | `upload_oss` | `true` | 是否上传安装包与更新清单到阿里云 OSS |
-| `sync_legacy_feeds` | `true` | 是否同步更新历史兼容自动更新源（仅 `xbuddy` 品牌且 `prod` 生效，无签名 macOS 自动拦截，Windows 放行无签名；其他品牌仅更新各自配置的 `UPDATE_FEED_URL`，未配置则跳过） |
 | `generate_release_notes` | `true` | 正式发版时处理更新日志（仅 `xbuddy` 品牌在 `mode=prod` 且 `upload_oss=true` 时调用 AI 自动生成并追加到 `bkms-doc` `main` 分支；其他品牌不自动生成、不推文档，仅复用 `bkms-doc` 中 `xbuddy` 同版本日志，无则跳过） |
-| `breaking_update` | `false` | 是否为破坏性更新（主更新源清单始终写入 `breakingUpdate`，默认 `false`；开启后写入 `true`，客户端更新确认弹窗会提示用户升级前备份数据；历史兼容更新源不写入该字段） |
+| `breaking_update` | `false` | 是否为破坏性更新（主更新源清单始终写入 `breakingUpdate`，默认 `false`；开启后写入 `true`，客户端更新确认弹窗会提示用户升级前备份数据） |
 
 ## 更新日志并发生成与失败补跑
 
@@ -26,7 +27,7 @@
 
 - **`xbuddy` 品牌**（需 `generate_release_notes=true`）：`generate_release_notes` 与 `build` 并发执行，拉取 `xbuddy` 完整历史与 `bkms-doc` `main` 分支；若 `bkms-doc/docs/guide/08-版本/xbuddy客户端.md` 已包含当前版本则直接复用，否则按上个版本到本次的提交调用 AI 生成品牌中立的更新日志。待 `upload_oss` 全绿且 `bkms-doc` 尚未包含当前版本时，`sync_bkms_doc` 会将更新日志追加并直推至 `bkms-doc` 的 `main` 分支。
 - **其他品牌**：不调用 AI、不校验 AI 配置、不执行 `sync_bkms_doc`，仅浅拉取 `bkms-doc` `main` 分支查找 `xbuddy客户端.md` 中同版本更新日志；命中则写入该品牌自己的更新清单，未命中（或未配置 `YUNXIAO_BKMS_DOC_REPO_URL`）则直接跳过。
-- `upload_oss` 会将取得的纯文本更新日志写入 `nightly[-mac].yml`（`xbuddy` 还会按需同步历史兼容更新源；未配置 `UPDATE_FEED_URL` 的品牌会跳过主更新源清单上传）；即便 `generate_release_notes` 失败，`upload_oss` 仍会继续发布安装包，不阻塞发版。
+- `upload_oss` 会将取得的纯文本更新日志写入主更新源清单 `stable[-mac].yml`（同时在同目录镜像一份 `nightly[-mac].yml` 以兼容旧版客户端自动升级；未配置 `UPDATE_FEED_URL` 的品牌会跳过主更新源清单上传）；即便 `generate_release_notes` 失败，`upload_oss` 仍会继续发布安装包，不阻塞发版。
 - 飞书通知在更新日志成功或跳过时保持静默（不额外输出更新文案）；仅当 `generate_release_notes` 或 `sync_bkms_doc` 失败时附带告警。
 - 失败补跑：发布目录产物（`desktop-release-*`）与日志产物（`desktop-release-notes`）均保留 **3 天**，可直接在对应 Actions 运行页点击 **Re-run failed jobs**，跳过重新打包，单独补跑更新日志生成/获取、`upload_oss --resume` 补刷清单与 `bkms-doc` 推送。
 
