@@ -37,11 +37,11 @@ on:
         type: boolean
         default: true
       sync_legacy_feeds:
-        description: 是否同步更新历史兼容自动更新源（仅 prod 生效，无签名 macOS 自动拦截，Windows 放行无签名）
+        description: 是否同步更新历史兼容自动更新源（仅 xbuddy 品牌且 prod 生效，无签名 macOS 自动拦截，Windows 放行无签名）
         type: boolean
         default: true
       generate_release_notes:
-        description: 正式发版时并发生成更新日志，写入更新清单并追加到 bkms-doc main 分支
+        description: 正式发版时处理更新日志（仅 xbuddy 品牌缺失时调用 AI 自动生成并同步 bkms-doc；其他品牌仅复用 xbuddy 同版本，无则跳过）
         type: boolean
         default: true
       breaking_update:
@@ -210,7 +210,7 @@ jobs:
             signed_flag="--signed"
           fi
           legacy_flag="--no-sync-legacy-feeds"
-          if [[ "$XBUDDY_SYNC_LEGACY_FEEDS" == "true" ]]; then
+          if [[ "$XBUDDY_BRAND" == "xbuddy" && "$XBUDDY_SYNC_LEGACY_FEEDS" == "true" ]]; then
             legacy_flag="--sync-legacy-feeds"
           fi
           node scripts/oss.ts preflight \
@@ -518,42 +518,57 @@ jobs:
   generate_release_notes:
     name: Generate release notes
     needs: [validate]
-    if: ${{ inputs.mode == 'prod' && inputs.upload_oss && inputs.generate_release_notes }}
+    if: ${{ inputs.mode == 'prod' && inputs.upload_oss && (inputs.brand != 'xbuddy' || inputs.generate_release_notes) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
       already_in_doc: ${{ steps.generate.outputs.already_in_doc }}
+      has_artifact: ${{ steps.generate.outputs.has_artifact }}
     steps:
       - name: Validate release notes settings
+        id: settings
         shell: bash
         env:
+          XBUDDY_BRAND: ${{ inputs.brand }}
           YUNXIAO_BKMS_DOC_REPO_URL: ${{ vars.YUNXIAO_BKMS_DOC_REPO_URL }}
           RELEASE_NOTES_AI_BASE_URL: ${{ vars.RELEASE_NOTES_AI_BASE_URL }}
           RELEASE_NOTES_AI_MODEL: ${{ vars.RELEASE_NOTES_AI_MODEL }}
           RELEASE_NOTES_AI_API_KEY: ${{ secrets.RELEASE_NOTES_AI_API_KEY }}
         run: |
           set -euo pipefail
-          failed=0
-          for name in YUNXIAO_BKMS_DOC_REPO_URL RELEASE_NOTES_AI_BASE_URL RELEASE_NOTES_AI_MODEL RELEASE_NOTES_AI_API_KEY; do
-            if [[ -z "${!name:-}" ]]; then
-              echo "::error::生成更新日志缺少 GitHub Actions 配置 $name"
-              failed=1
-            fi
-          done
-          exit "$failed"
+          if [[ "$XBUDDY_BRAND" == "xbuddy" ]]; then
+            failed=0
+            for name in YUNXIAO_BKMS_DOC_REPO_URL RELEASE_NOTES_AI_BASE_URL RELEASE_NOTES_AI_MODEL RELEASE_NOTES_AI_API_KEY; do
+              if [[ -z "${!name:-}" ]]; then
+                echo "::error::生成更新日志缺少 GitHub Actions 配置 $name"
+                failed=1
+              fi
+            done
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
+            exit "$failed"
+          fi
+          if [[ -z "${YUNXIAO_BKMS_DOC_REPO_URL:-}" ]]; then
+            echo "未配置 YUNXIAO_BKMS_DOC_REPO_URL，非 xbuddy 品牌跳过获取同版本更新日志"
+            echo "should_run=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "should_run=true" >> "$GITHUB_OUTPUT"
 
       - name: Set up Node.js
+        if: steps.settings.outputs.should_run == 'true'
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           node-version: '24'
 
-      # 保留完整提交历史以便按 --first-parent 定位上一版本号基准提交
+      # xbuddy 品牌保留完整提交历史以按 --first-parent 定位上一版本号基准提交；其他品牌仅浅拉取脚本复用已有版本日志
       - name: Check out XBuddy from Yunxiao
+        if: steps.settings.outputs.should_run == 'true'
         shell: bash
         env:
           REPO_URL: ${{ vars.YUNXIAO_XBUDDY_REPO_URL }}
           REPO_REF: ${{ inputs.xbuddy_ref }}
           REPO_TOKEN: ${{ secrets.YUNXIAO_GIT_TOKEN }}
+          XBUDDY_BRAND: ${{ inputs.brand }}
         run: |
           set -euo pipefail
           node --input-type=module <<'NODE'
@@ -561,6 +576,7 @@ jobs:
           const repoUrl = process.env.REPO_URL?.trim()
           const ref = process.env.REPO_REF?.trim()
           const token = process.env.REPO_TOKEN?.trim()
+          const fullHistory = process.env.XBUDDY_BRAND?.trim() === 'xbuddy'
           if (!repoUrl || !ref || !token) throw new Error('缺少云效拉取所需配置')
           const basic = Buffer.from(`oauth2:${token}`, 'utf8').toString('base64')
           const authHeader = `Authorization: Basic ${basic}`
@@ -573,8 +589,11 @@ jobs:
             })
           git(['init', '.'])
           git(['remote', 'add', 'origin', repoUrl])
+          const fetchArgs = fullHistory
+            ? ['-c', `http.extraHeader=${authHeader}`, 'fetch', '--no-tags', 'origin', ref]
+            : ['-c', `http.extraHeader=${authHeader}`, 'fetch', '--no-tags', '--depth=1', 'origin', ref]
           try {
-            git(['-c', `http.extraHeader=${authHeader}`, 'fetch', '--no-tags', 'origin', ref])
+            git(fetchArgs)
             git(['checkout', '--detach', 'FETCH_HEAD'])
           } catch {
             if (!/^[0-9a-f]{7,40}$/i.test(ref)) {
@@ -588,10 +607,11 @@ jobs:
             }
           }
           const head = execFileSync('git', ['rev-parse', '--short', 'HEAD'], { encoding: 'utf8' }).trim()
-          console.log(`✓ 已检出 XBuddy（完整历史）: ref=${ref} commit=${head}`)
+          console.log(`✓ 已检出 XBuddy${fullHistory ? '（完整历史）' : ''}: ref=${ref} commit=${head}`)
           NODE
 
       - name: Check out bkms-doc main from Yunxiao
+        if: steps.settings.outputs.should_run == 'true'
         shell: bash
         env:
           REPO_URL: ${{ vars.YUNXIAO_BKMS_DOC_REPO_URL }}
@@ -627,26 +647,39 @@ jobs:
 
       - name: Generate release notes
         id: generate
+        if: steps.settings.outputs.should_run == 'true'
         shell: bash
         env:
           RELEASE_NOTES_AI_BASE_URL: ${{ vars.RELEASE_NOTES_AI_BASE_URL }}
           RELEASE_NOTES_AI_MODEL: ${{ vars.RELEASE_NOTES_AI_MODEL }}
           RELEASE_NOTES_AI_API_KEY: ${{ secrets.RELEASE_NOTES_AI_API_KEY }}
+          XBUDDY_BRAND: ${{ inputs.brand }}
           XBUDDY_VERSION: ${{ needs.validate.outputs.version }}
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/release-notes"
-          node scripts/release-notes.ts generate \
-            --repo-dir . \
-            --version "$XBUDDY_VERSION" \
-            --doc-file "$RUNNER_TEMP/bkms-doc/docs/guide/08-版本/xbuddy客户端.md" \
-            --doc-output "$RUNNER_TEMP/release-notes/doc.md" \
-            --feed-output "$RUNNER_TEMP/release-notes/feed.txt" \
+          args=(
+            --repo-dir .
+            --version "$XBUDDY_VERSION"
+            --doc-file "$RUNNER_TEMP/bkms-doc/docs/guide/08-版本/xbuddy客户端.md"
+            --doc-output "$RUNNER_TEMP/release-notes/doc.md"
+            --feed-output "$RUNNER_TEMP/release-notes/feed.txt"
             --meta-output "$RUNNER_TEMP/release-notes/meta.json"
+          )
+          if [[ "$XBUDDY_BRAND" != "xbuddy" ]]; then
+            args+=(--existing-only)
+          fi
+          node scripts/release-notes.ts generate "${args[@]}"
           already_in_doc="$(node --input-type=module -e 'import { readFileSync } from "node:fs"; const meta = JSON.parse(readFileSync(process.argv[1], "utf8")); process.stdout.write(meta.alreadyInDoc === true ? "true" : "false")' "$RUNNER_TEMP/release-notes/meta.json")"
+          has_artifact="false"
+          if [[ -s "$RUNNER_TEMP/release-notes/feed.txt" || -s "$RUNNER_TEMP/release-notes/doc.md" ]]; then
+            has_artifact="true"
+          fi
           echo "already_in_doc=$already_in_doc" >> "$GITHUB_OUTPUT"
+          echo "has_artifact=$has_artifact" >> "$GITHUB_OUTPUT"
 
       - name: Upload release notes artifact
+        if: steps.generate.outputs.has_artifact == 'true'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: desktop-release-notes
@@ -727,7 +760,7 @@ jobs:
           path: ${{ runner.temp }}/release-bundle
 
       - name: Download release notes
-        if: needs.generate_release_notes.result == 'success'
+        if: needs.generate_release_notes.result == 'success' && needs.generate_release_notes.outputs.has_artifact == 'true'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: desktop-release-notes
@@ -758,7 +791,7 @@ jobs:
             signed_flag="--signed"
           fi
           legacy_flag="--no-sync-legacy-feeds"
-          if [[ "$XBUDDY_SYNC_LEGACY_FEEDS" == "true" ]]; then
+          if [[ "$XBUDDY_BRAND" == "xbuddy" && "$XBUDDY_SYNC_LEGACY_FEEDS" == "true" ]]; then
             legacy_flag="--sync-legacy-feeds"
           fi
           breaking_flag="--no-breaking-update"
@@ -799,7 +832,7 @@ jobs:
   sync_bkms_doc:
     name: Sync bkms-doc
     needs: [validate, build, generate_release_notes, upload_oss]
-    if: ${{ inputs.mode == 'prod' && inputs.upload_oss && inputs.generate_release_notes && needs.generate_release_notes.outputs.already_in_doc != 'true' }}
+    if: ${{ inputs.brand == 'xbuddy' && inputs.mode == 'prod' && inputs.upload_oss && inputs.generate_release_notes && needs.generate_release_notes.outputs.already_in_doc != 'true' && needs.generate_release_notes.outputs.has_artifact == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -1034,7 +1067,11 @@ jobs:
           if (( ${#sign_parts[@]} > 1 )); then sign_line+=" / ${sign_parts[1]}"; fi
           release_notes_alerts=""
           if [[ "${RELEASE_NOTES_RESULT:-}" == "failure" ]]; then
-            release_notes_alerts+='⚠️ 更新日志自动生成失败（不影响安装包发布），可在 Actions 页面点击 "Re-run failed jobs" 单独补跑'$'\n'
+            if [[ "$XBUDDY_BRAND" == "xbuddy" ]]; then
+              release_notes_alerts+='⚠️ 更新日志自动生成失败（不影响安装包发布），可在 Actions 页面点击 "Re-run failed jobs" 单独补跑'$'\n'
+            else
+              release_notes_alerts+='⚠️ 获取 xbuddy 同版本更新日志失败（不影响安装包发布），可在 Actions 页面点击 "Re-run failed jobs" 单独补跑'$'\n'
+            fi
           fi
           if [[ "${SYNC_BKMS_DOC_RESULT:-}" == "failure" ]]; then
             release_notes_alerts+='⚠️ 同步更新日志到 bkms-doc (main) 失败，可在 Actions 页面点击 "Re-run failed jobs" 单独补推'$'\n'
