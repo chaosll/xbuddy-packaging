@@ -37,13 +37,25 @@ on:
         type: boolean
         default: true
       generate_release_notes:
-        description: 正式发版时处理更新日志（仅 xbuddy 品牌缺失时调用 AI 自动生成并同步 bkms-doc；其他品牌仅复用 xbuddy 同版本，无则跳过）
+        description: 处理更新日志（开启 upload_oss 时生效：prod 全品牌及 dev/test 均基于上个 v* 标签到当前提交并合并 DSH 上游日志自动生成；仅 xbuddy+prod 同步至 bkms-doc，其他品牌 prod 同版本优先复用 bkms-doc）
         type: boolean
         default: true
       breaking_update:
         description: '是否为破坏性更新（开启后主更新源清单写入 breakingUpdate: true，客户端弹窗提示用户升级前备份数据）'
         type: boolean
         default: false
+      release_notes_base_ref:
+        description: 更新日志基准提交或标签（可选；留空时自动取上个 v* 标签或历史版本首次提交）
+        type: string
+        default: ''
+      auto_bump_version:
+        description: prod 正式发版时自动递增 package.json 末位版本号（HEAD 已定版时自动跳过；填写 release_version 时以指定值为准）
+        type: boolean
+        default: true
+      release_version:
+        description: 手动指定 prod 目标版本号（如 0.4.0，优先级高于 auto_bump_version；留空则按自动升版策略处理）
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -56,6 +68,8 @@ jobs:
     outputs:
       matrix: ${{ steps.prepare.outputs.matrix }}
       version: ${{ steps.prepare.outputs.version }}
+      should_bump: ${{ steps.prepare.outputs.should_bump }}
+      base_sha: ${{ steps.prepare.outputs.base_sha }}
     steps:
       - name: Set up Node.js
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
@@ -115,14 +129,14 @@ jobs:
           git(['init', '.'])
           git(['remote', 'add', 'origin', repoUrl])
           try {
-            git(['-c', `http.extraHeader=${authHeader}`, 'fetch', '--no-tags', '--depth=1', 'origin', ref])
+            git(['-c', `http.extraHeader=${authHeader}`, 'fetch', '--tags', '--depth=2', 'origin', ref])
             git(['checkout', '--detach', 'FETCH_HEAD'])
           } catch {
             if (!/^[0-9a-f]{7,40}$/i.test(ref)) {
               throw new Error(`无法从云效拉取 xbuddy 引用: ${ref}`)
             }
             try {
-              git(['-c', `http.extraHeader=${authHeader}`, 'fetch', '--no-tags', 'origin'])
+              git(['-c', `http.extraHeader=${authHeader}`, 'fetch', '--tags', 'origin'])
               git(['checkout', '--detach', ref])
             } catch {
               throw new Error(`无法从云效检出 xbuddy 提交: ${ref}`)
@@ -141,6 +155,10 @@ jobs:
           XBUDDY_PLATFORM: ${{ inputs.platform }}
           XBUDDY_MACOS_SIGNED: ${{ inputs.macos_signed }}
           XBUDDY_WINDOWS_SIGNED: ${{ inputs.windows_signed }}
+          XBUDDY_UPLOAD_OSS: ${{ inputs.upload_oss }}
+          XBUDDY_REF: ${{ inputs.xbuddy_ref }}
+          XBUDDY_AUTO_BUMP_VERSION: ${{ inputs.auto_bump_version }}
+          XBUDDY_RELEASE_VERSION: ${{ inputs.release_version }}
         run: |
           set -euo pipefail
           node scripts/ci-preflight.ts prepare-matrix \
@@ -149,7 +167,20 @@ jobs:
             --platform "$XBUDDY_PLATFORM" \
             --macos-signed "$XBUDDY_MACOS_SIGNED" \
             --windows-signed "$XBUDDY_WINDOWS_SIGNED" \
+            --upload-oss "$XBUDDY_UPLOAD_OSS" \
+            --ref "$XBUDDY_REF" \
+            --auto-bump-version "$XBUDDY_AUTO_BUMP_VERSION" \
+            --release-version "$XBUDDY_RELEASE_VERSION" \
             --github-output "$GITHUB_OUTPUT"
+
+      - name: Apply release version locally
+        if: steps.prepare.outcome == 'success' && steps.prepare.outputs.should_bump == 'true'
+        shell: bash
+        env:
+          XBUDDY_VERSION: ${{ steps.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          node scripts/version.ts set --version "$XBUDDY_VERSION"
 
       - name: Validate plugin manifests and third-party patches
         if: steps.prepare.outcome == 'success'
@@ -243,6 +274,7 @@ jobs:
         env:
           REPO_URL: ${{ vars.YUNXIAO_XBUDDY_REPO_URL }}
           REPO_REF: ${{ inputs.xbuddy_ref }}
+          BASE_SHA: ${{ needs.validate.outputs.base_sha }}
           REPO_TOKEN: ${{ secrets.YUNXIAO_GIT_TOKEN }}
         run: |
           set -euo pipefail
@@ -250,6 +282,7 @@ jobs:
           import { execFileSync } from 'node:child_process'
           const repoUrl = process.env.REPO_URL?.trim()
           const ref = process.env.REPO_REF?.trim()
+          const baseSha = process.env.BASE_SHA?.trim()
           const token = process.env.REPO_TOKEN?.trim()
           if (!repoUrl || !ref || !token) throw new Error('缺少云效拉取所需配置')
           const basic = Buffer.from(`oauth2:${token}`, 'utf8').toString('base64')
@@ -277,9 +310,28 @@ jobs:
               throw new Error(`无法从云效检出 xbuddy 提交: ${ref}`)
             }
           }
+          if (baseSha) {
+            const current = execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim()
+            if (current !== baseSha) {
+              try {
+                git(['-c', `http.extraHeader=${authHeader}`, 'fetch', '--no-tags', '--depth=1', 'origin', baseSha])
+                git(['checkout', '--detach', 'FETCH_HEAD'])
+              } catch {
+                git(['-c', `http.extraHeader=${authHeader}`, 'fetch', '--no-tags', 'origin'])
+                git(['checkout', '--detach', baseSha])
+              }
+            }
+          }
           const head = execFileSync('git', ['rev-parse', '--short', 'HEAD'], { encoding: 'utf8' }).trim()
           console.log(`✓ 已检出 XBuddy: ref=${ref} commit=${head}`)
           NODE
+
+      - name: Apply release version locally
+        if: needs.validate.outputs.should_bump == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          node scripts/version.ts set --version "$XBUDDY_VERSION"
 
       - name: Preflight macOS notarization
         if: matrix.platform == 'macos' && matrix.signed
@@ -515,7 +567,7 @@ jobs:
   generate_release_notes:
     name: Generate release notes
     needs: [validate]
-    if: ${{ inputs.mode == 'prod' && inputs.upload_oss && (inputs.brand != 'xbuddy' || inputs.generate_release_notes) }}
+    if: ${{ inputs.upload_oss && inputs.generate_release_notes }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
@@ -527,29 +579,31 @@ jobs:
         shell: bash
         env:
           XBUDDY_BRAND: ${{ inputs.brand }}
+          XBUDDY_MODE: ${{ inputs.mode }}
           YUNXIAO_BKMS_DOC_REPO_URL: ${{ vars.YUNXIAO_BKMS_DOC_REPO_URL }}
           RELEASE_NOTES_AI_BASE_URL: ${{ vars.RELEASE_NOTES_AI_BASE_URL }}
           RELEASE_NOTES_AI_MODEL: ${{ vars.RELEASE_NOTES_AI_MODEL }}
           RELEASE_NOTES_AI_API_KEY: ${{ secrets.RELEASE_NOTES_AI_API_KEY }}
         run: |
           set -euo pipefail
-          if [[ "$XBUDDY_BRAND" == "xbuddy" ]]; then
-            failed=0
-            for name in YUNXIAO_BKMS_DOC_REPO_URL RELEASE_NOTES_AI_BASE_URL RELEASE_NOTES_AI_MODEL RELEASE_NOTES_AI_API_KEY; do
-              if [[ -z "${!name:-}" ]]; then
-                echo "::error::生成更新日志缺少 GitHub Actions 配置 $name"
-                failed=1
-              fi
-            done
-            echo "should_run=true" >> "$GITHUB_OUTPUT"
-            exit "$failed"
+          failed=0
+          for name in RELEASE_NOTES_AI_BASE_URL RELEASE_NOTES_AI_MODEL RELEASE_NOTES_AI_API_KEY; do
+            if [[ -z "${!name:-}" ]]; then
+              echo "::error::生成更新日志缺少 GitHub Actions 配置 $name"
+              failed=1
+            fi
+          done
+          if [[ "$XBUDDY_BRAND" == "xbuddy" && "$XBUDDY_MODE" == "prod" && -z "${YUNXIAO_BKMS_DOC_REPO_URL:-}" ]]; then
+            echo "::error::xbuddy 正式版生成更新日志缺少 GitHub Actions 配置 YUNXIAO_BKMS_DOC_REPO_URL"
+            failed=1
           fi
-          if [[ -z "${YUNXIAO_BKMS_DOC_REPO_URL:-}" ]]; then
-            echo "未配置 YUNXIAO_BKMS_DOC_REPO_URL，非 xbuddy 品牌跳过获取同版本更新日志"
-            echo "should_run=false" >> "$GITHUB_OUTPUT"
-            exit 0
+          has_doc_repo="false"
+          if [[ -n "${YUNXIAO_BKMS_DOC_REPO_URL:-}" ]]; then
+            has_doc_repo="true"
           fi
           echo "should_run=true" >> "$GITHUB_OUTPUT"
+          echo "has_doc_repo=$has_doc_repo" >> "$GITHUB_OUTPUT"
+          exit "$failed"
 
       - name: Set up Node.js
         if: steps.settings.outputs.should_run == 'true'
@@ -557,23 +611,23 @@ jobs:
         with:
           node-version: '^24.22.3'
 
-      # xbuddy 品牌保留完整提交历史以按 --first-parent 定位上一版本号基准提交；其他品牌仅浅拉取脚本复用已有版本日志
+      # 保留完整提交历史和所有 v* 标签，以按 merge-base(最新标签, HEAD) 或 --first-parent 精准定位基准提交
       - name: Check out XBuddy from Yunxiao
         if: steps.settings.outputs.should_run == 'true'
         shell: bash
         env:
           REPO_URL: ${{ vars.YUNXIAO_XBUDDY_REPO_URL }}
           REPO_REF: ${{ inputs.xbuddy_ref }}
+          BASE_SHA: ${{ needs.validate.outputs.base_sha }}
           REPO_TOKEN: ${{ secrets.YUNXIAO_GIT_TOKEN }}
-          XBUDDY_BRAND: ${{ inputs.brand }}
         run: |
           set -euo pipefail
           node --input-type=module <<'NODE'
           import { execFileSync } from 'node:child_process'
           const repoUrl = process.env.REPO_URL?.trim()
           const ref = process.env.REPO_REF?.trim()
+          const baseSha = process.env.BASE_SHA?.trim()
           const token = process.env.REPO_TOKEN?.trim()
-          const fullHistory = process.env.XBUDDY_BRAND?.trim() === 'xbuddy'
           if (!repoUrl || !ref || !token) throw new Error('缺少云效拉取所需配置')
           const basic = Buffer.from(`oauth2:${token}`, 'utf8').toString('base64')
           const authHeader = `Authorization: Basic ${basic}`
@@ -586,29 +640,46 @@ jobs:
             })
           git(['init', '.'])
           git(['remote', 'add', 'origin', repoUrl])
-          const fetchArgs = fullHistory
-            ? ['-c', `http.extraHeader=${authHeader}`, 'fetch', '--no-tags', 'origin', ref]
-            : ['-c', `http.extraHeader=${authHeader}`, 'fetch', '--no-tags', '--depth=1', 'origin', ref]
           try {
-            git(fetchArgs)
+            git(['-c', `http.extraHeader=${authHeader}`, 'fetch', '--tags', 'origin', ref])
             git(['checkout', '--detach', 'FETCH_HEAD'])
           } catch {
             if (!/^[0-9a-f]{7,40}$/i.test(ref)) {
               throw new Error(`无法从云效拉取 xbuddy 引用: ${ref}`)
             }
             try {
-              git(['-c', `http.extraHeader=${authHeader}`, 'fetch', '--no-tags', 'origin'])
+              git(['-c', `http.extraHeader=${authHeader}`, 'fetch', '--tags', 'origin'])
               git(['checkout', '--detach', ref])
             } catch {
               throw new Error(`无法从云效检出 xbuddy 提交: ${ref}`)
             }
           }
+          if (baseSha) {
+            const current = execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim()
+            if (current !== baseSha) {
+              try {
+                git(['checkout', '--detach', baseSha])
+              } catch {
+                git(['-c', `http.extraHeader=${authHeader}`, 'fetch', '--tags', 'origin'])
+                git(['checkout', '--detach', baseSha])
+              }
+            }
+          }
           const head = execFileSync('git', ['rev-parse', '--short', 'HEAD'], { encoding: 'utf8' }).trim()
-          console.log(`✓ 已检出 XBuddy${fullHistory ? '（完整历史）' : ''}: ref=${ref} commit=${head}`)
+          console.log(`✓ 已检出 XBuddy（完整历史与标签）: ref=${ref} commit=${head}`)
           NODE
 
+      - name: Apply release version locally
+        if: steps.settings.outputs.should_run == 'true' && needs.validate.outputs.should_bump == 'true'
+        shell: bash
+        env:
+          XBUDDY_VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          set -euo pipefail
+          node scripts/version.ts set --version "$XBUDDY_VERSION"
+
       - name: Check out bkms-doc main from Yunxiao
-        if: steps.settings.outputs.should_run == 'true'
+        if: steps.settings.outputs.should_run == 'true' && steps.settings.outputs.has_doc_repo == 'true'
         shell: bash
         env:
           REPO_URL: ${{ vars.YUNXIAO_BKMS_DOC_REPO_URL }}
@@ -647,24 +718,33 @@ jobs:
         if: steps.settings.outputs.should_run == 'true'
         shell: bash
         env:
+          GITHUB_TOKEN: ${{ github.token }}
           RELEASE_NOTES_AI_BASE_URL: ${{ vars.RELEASE_NOTES_AI_BASE_URL }}
           RELEASE_NOTES_AI_MODEL: ${{ vars.RELEASE_NOTES_AI_MODEL }}
           RELEASE_NOTES_AI_API_KEY: ${{ secrets.RELEASE_NOTES_AI_API_KEY }}
           XBUDDY_BRAND: ${{ inputs.brand }}
+          XBUDDY_MODE: ${{ inputs.mode }}
           XBUDDY_VERSION: ${{ needs.validate.outputs.version }}
+          XBUDDY_RELEASE_NOTES_BASE_REF: ${{ inputs.release_notes_base_ref }}
+          XBUDDY_HAS_DOC_REPO: ${{ steps.settings.outputs.has_doc_repo }}
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/release-notes"
           args=(
             --repo-dir .
             --version "$XBUDDY_VERSION"
-            --doc-file "$RUNNER_TEMP/bkms-doc/docs/guide/08-版本/xbuddy客户端.md"
             --doc-output "$RUNNER_TEMP/release-notes/doc.md"
             --feed-output "$RUNNER_TEMP/release-notes/feed.txt"
             --meta-output "$RUNNER_TEMP/release-notes/meta.json"
           )
-          if [[ "$XBUDDY_BRAND" != "xbuddy" ]]; then
-            args+=(--existing-only)
+          if [[ "$XBUDDY_HAS_DOC_REPO" == "true" ]]; then
+            args+=(--doc-file "$RUNNER_TEMP/bkms-doc/docs/guide/08-版本/xbuddy客户端.md")
+          fi
+          if [[ -n "${XBUDDY_RELEASE_NOTES_BASE_REF:-}" ]]; then
+            args+=(--base-ref "$XBUDDY_RELEASE_NOTES_BASE_REF")
+          fi
+          if [[ "$XBUDDY_MODE" != "prod" ]]; then
+            args+=(--force)
           fi
           node scripts/release-notes.ts generate "${args[@]}"
           already_in_doc="$(node --input-type=module -e 'import { readFileSync } from "node:fs"; const meta = JSON.parse(readFileSync(process.argv[1], "utf8")); process.stdout.write(meta.alreadyInDoc === true ? "true" : "false")' "$RUNNER_TEMP/release-notes/meta.json")"
@@ -705,6 +785,7 @@ jobs:
         env:
           REPO_URL: ${{ vars.YUNXIAO_XBUDDY_REPO_URL }}
           REPO_REF: ${{ inputs.xbuddy_ref }}
+          BASE_SHA: ${{ needs.validate.outputs.base_sha }}
           REPO_TOKEN: ${{ secrets.YUNXIAO_GIT_TOKEN }}
         run: |
           set -euo pipefail
@@ -712,6 +793,7 @@ jobs:
           import { execFileSync } from 'node:child_process'
           const repoUrl = process.env.REPO_URL?.trim()
           const ref = process.env.REPO_REF?.trim()
+          const baseSha = process.env.BASE_SHA?.trim()
           const token = process.env.REPO_TOKEN?.trim()
           if (!repoUrl || !ref || !token) throw new Error('缺少云效拉取所需配置')
           const basic = Buffer.from(`oauth2:${token}`, 'utf8').toString('base64')
@@ -739,9 +821,30 @@ jobs:
               throw new Error(`无法从云效检出 xbuddy 提交: ${ref}`)
             }
           }
+          if (baseSha) {
+            const current = execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim()
+            if (current !== baseSha) {
+              try {
+                git(['-c', `http.extraHeader=${authHeader}`, 'fetch', '--no-tags', '--depth=1', 'origin', baseSha])
+                git(['checkout', '--detach', 'FETCH_HEAD'])
+              } catch {
+                git(['-c', `http.extraHeader=${authHeader}`, 'fetch', '--no-tags', 'origin'])
+                git(['checkout', '--detach', baseSha])
+              }
+            }
+          }
           const head = execFileSync('git', ['rev-parse', '--short', 'HEAD'], { encoding: 'utf8' }).trim()
           console.log(`✓ 已检出 XBuddy: ref=${ref} commit=${head}`)
           NODE
+
+      - name: Apply release version locally
+        if: needs.validate.outputs.should_bump == 'true'
+        shell: bash
+        env:
+          XBUDDY_VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          set -euo pipefail
+          node scripts/version.ts set --version "$XBUDDY_VERSION"
 
       - name: Install js-yaml for manifest rewrite
         shell: bash
@@ -837,6 +940,7 @@ jobs:
         env:
           REPO_URL: ${{ vars.YUNXIAO_XBUDDY_REPO_URL }}
           REPO_REF: ${{ inputs.xbuddy_ref }}
+          BASE_SHA: ${{ needs.validate.outputs.base_sha }}
           REPO_TOKEN: ${{ secrets.YUNXIAO_GIT_TOKEN }}
         run: |
           set -euo pipefail
@@ -844,6 +948,7 @@ jobs:
           import { execFileSync } from 'node:child_process'
           const repoUrl = process.env.REPO_URL?.trim()
           const ref = process.env.REPO_REF?.trim()
+          const baseSha = process.env.BASE_SHA?.trim()
           const token = process.env.REPO_TOKEN?.trim()
           if (!repoUrl || !ref || !token) throw new Error('缺少云效拉取所需配置')
           const basic = Buffer.from(`oauth2:${token}`, 'utf8').toString('base64')
@@ -869,6 +974,18 @@ jobs:
               git(['checkout', '--detach', ref])
             } catch {
               throw new Error(`无法从云效检出 xbuddy 提交: ${ref}`)
+            }
+          }
+          if (baseSha) {
+            const current = execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim()
+            if (current !== baseSha) {
+              try {
+                git(['-c', `http.extraHeader=${authHeader}`, 'fetch', '--no-tags', '--depth=1', 'origin', baseSha])
+                git(['checkout', '--detach', 'FETCH_HEAD'])
+              } catch {
+                git(['-c', `http.extraHeader=${authHeader}`, 'fetch', '--no-tags', 'origin'])
+                git(['checkout', '--detach', baseSha])
+              }
             }
           }
           const head = execFileSync('git', ['rev-parse', '--short', 'HEAD'], { encoding: 'utf8' }).trim()
@@ -938,9 +1055,111 @@ jobs:
           )
           NODE
 
+  sync_release:
+    name: Sync version and tag
+    needs: [validate, build, upload_oss]
+    if: ${{ inputs.mode == 'prod' && inputs.upload_oss && (needs.validate.outputs.should_bump == 'true' || inputs.brand == 'xbuddy') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Set up Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: '^24.22.3'
+
+      - name: Check out XBuddy from Yunxiao
+        shell: bash
+        env:
+          REPO_URL: ${{ vars.YUNXIAO_XBUDDY_REPO_URL }}
+          REPO_REF: ${{ inputs.xbuddy_ref }}
+          BASE_SHA: ${{ needs.validate.outputs.base_sha }}
+          REPO_TOKEN: ${{ secrets.YUNXIAO_GIT_TOKEN }}
+        run: |
+          set -euo pipefail
+          node --input-type=module <<'NODE'
+          import { execFileSync } from 'node:child_process'
+          const repoUrl = process.env.REPO_URL?.trim()
+          const ref = process.env.REPO_REF?.trim()
+          const baseSha = process.env.BASE_SHA?.trim()
+          const token = process.env.REPO_TOKEN?.trim()
+          if (!repoUrl || !ref || !token) throw new Error('缺少云效拉取所需配置')
+          const basic = Buffer.from(`oauth2:${token}`, 'utf8').toString('base64')
+          const authHeader = `Authorization: Basic ${basic}`
+          console.log(`::add-mask::${basic}`)
+          console.log(`::add-mask::${authHeader}`)
+          const git = (args) =>
+            execFileSync('git', args, {
+              stdio: 'inherit',
+              env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+            })
+          git(['init', '.'])
+          git(['remote', 'add', 'origin', repoUrl])
+          try {
+            git(['-c', `http.extraHeader=${authHeader}`, 'fetch', '--no-tags', '--depth=1', 'origin', baseSha || ref])
+            git(['checkout', '--detach', 'FETCH_HEAD'])
+          } catch {
+            git(['-c', `http.extraHeader=${authHeader}`, 'fetch', '--no-tags', 'origin'])
+            git(['checkout', '--detach', baseSha || ref])
+          }
+          const head = execFileSync('git', ['rev-parse', '--short', 'HEAD'], { encoding: 'utf8' }).trim()
+          console.log(`✓ 已检出 XBuddy: commit=${head}`)
+          NODE
+
+      # 通过 GIT_CONFIG_* 环境变量注入认证头，让 sync-release 内部的 git fetch/push 免密且不落盘到 .git/config
+      - name: Sync version and tag to Yunxiao
+        shell: bash
+        env:
+          REPO_TOKEN: ${{ secrets.YUNXIAO_GIT_TOKEN }}
+          XBUDDY_BRAND: ${{ inputs.brand }}
+          XBUDDY_REF: ${{ inputs.xbuddy_ref }}
+          XBUDDY_BASE_SHA: ${{ needs.validate.outputs.base_sha }}
+          XBUDDY_VERSION: ${{ needs.validate.outputs.version }}
+          XBUDDY_SHOULD_BUMP: ${{ needs.validate.outputs.should_bump }}
+        run: |
+          set -euo pipefail
+          node --input-type=module <<'NODE'
+          import { execFileSync } from 'node:child_process'
+          const token = process.env.REPO_TOKEN?.trim()
+          const brand = process.env.XBUDDY_BRAND?.trim()
+          const ref = process.env.XBUDDY_REF?.trim()
+          const baseSha = process.env.XBUDDY_BASE_SHA?.trim()
+          const version = process.env.XBUDDY_VERSION?.trim()
+          const shouldBump = process.env.XBUDDY_SHOULD_BUMP === 'true'
+          if (!token || !brand || !ref || !baseSha || !version) {
+            throw new Error('缺少回写版本号与打标签所需配置')
+          }
+          const basic = Buffer.from(`oauth2:${token}`, 'utf8').toString('base64')
+          const authHeader = `Authorization: Basic ${basic}`
+          console.log(`::add-mask::${basic}`)
+          console.log(`::add-mask::${authHeader}`)
+          const gitEnv = {
+            ...process.env,
+            GIT_TERMINAL_PROMPT: '0',
+            GIT_CONFIG_COUNT: '1',
+            GIT_CONFIG_KEY_0: 'http.extraHeader',
+            GIT_CONFIG_VALUE_0: authHeader,
+          }
+          const args = [
+            'scripts/version.ts',
+            'sync-release',
+            '--repo-dir',
+            '.',
+            '--branch',
+            ref,
+            '--base-sha',
+            baseSha,
+            '--version',
+            version,
+          ]
+          if (shouldBump) args.push('--bump')
+          if (brand === 'xbuddy') args.push('--tag')
+          if (shouldBump && ref === 'main') args.push('--sync-branch', 'dev')
+          execFileSync(process.execPath, args, { stdio: 'inherit', env: gitEnv })
+          NODE
+
   notify:
     name: Notify
-    needs: [validate, build, generate_release_notes, upload_oss, sync_bkms_doc]
+    needs: [validate, build, generate_release_notes, upload_oss, sync_bkms_doc, sync_release]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -963,6 +1182,7 @@ jobs:
           XBUDDY_UPLOAD_OSS: ${{ inputs.upload_oss }}
           RELEASE_NOTES_RESULT: ${{ needs.generate_release_notes.result }}
           SYNC_BKMS_DOC_RESULT: ${{ needs.sync_bkms_doc.result }}
+          SYNC_RELEASE_RESULT: ${{ needs.sync_release.result }}
         run: |
           set -euo pipefail
           if [[ -z "${FEISHU_WEBHOOK_URL:-}" ]]; then
@@ -971,60 +1191,67 @@ jobs:
           fi
           jobs="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/attempts/${GITHUB_RUN_ATTEMPT}/jobs" --paginate \
             -q '.jobs[] | select(.name != "Notify") | "\(.conclusion // .status)\t\(.name)"')"
-          # 勾选上传 OSS 时才附带各平台安装包地址及主更新渠道明细，否则只给详情链接
           declare -A urls=()
-          declare -A primary_feeds=()
+          declare -A job_status=()
           url_dir="$(mktemp -d)"
           trap 'rm -rf -- "$url_dir"' EXIT
           if [[ "$XBUDDY_UPLOAD_OSS" == true ]] && gh run download "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" -p 'download-url-*' -D "$url_dir" 2>/dev/null; then
             shopt -s nullglob
             url_files=("$url_dir"/*/url.txt "$url_dir"/url.txt)
-            feed_files=("$url_dir"/*/feeds.txt "$url_dir"/feeds.txt)
             shopt -u nullglob
             if (( ${#url_files[@]} > 0 )); then
               while IFS=$'\t' read -r label url; do
                 [[ -n "${url:-}" ]] && urls["$label"]+="${url}"$'\n'
               done < <(cat "${url_files[@]}")
             fi
-            if (( ${#feed_files[@]} > 0 )); then
-              while IFS=$'\t' read -r label kind url; do
-                [[ -z "${url:-}" ]] && continue
-                if [[ "$kind" == "primary" ]]; then
-                  primary_feeds["$label"]+="${url}"$'\n'
-                fi
-              done < <(cat "${feed_files[@]}")
-            fi
           fi
+          while IFS=$'\t' read -r conclusion name; do
+            [[ -z "${name:-}" ]] && continue
+            job_status["$name"]="$conclusion"
+          done <<< "$jobs"
           has_build_failure=0
           has_oss_failure=0
           has_non_success=0
           lines=""
-          while IFS=$'\t' read -r conclusion name; do
-            [[ -z "${name:-}" ]] && continue
-            if [[ "$name" == "Generate release notes" || "$name" == "Sync bkms-doc" ]]; then
-              continue
-            fi
-            if [[ "$name" == "Validate brand and mode" ]]; then
-              [[ "$conclusion" == "success" ]] && continue
-              name="前置校验"
-            fi
-            if [[ "$name" == "OSS 上传 - "* && "$conclusion" == "skipped" ]]; then
-              continue
-            fi
-            if [[ "$conclusion" == "failure" ]]; then
-              if [[ "$name" == "OSS 上传 - "* ]]; then has_oss_failure=1; else has_build_failure=1; fi
-            elif [[ "$conclusion" != "success" && "$conclusion" != "skipped" ]]; then
+          validate_status="${job_status[Validate brand and mode]:-}"
+          if [[ "$validate_status" == "failure" ]]; then
+            has_build_failure=1
+            lines+="❌ 前置校验"$'\n'
+          elif [[ -n "$validate_status" && "$validate_status" != "success" ]]; then
+            has_non_success=1
+            lines+="⚪ 前置校验"$'\n'
+          fi
+          for plat in "Windows x64" "macOS arm64"; do
+            build_c="${job_status[$plat]:-}"
+            [[ -z "$build_c" ]] && continue
+            oss_name="OSS 上传 - $plat"
+            oss_c="${job_status[$oss_name]:-}"
+            if [[ "$build_c" == "success" ]]; then
+              if [[ "$XBUDDY_UPLOAD_OSS" == "true" && "$oss_c" == "failure" ]]; then
+                has_oss_failure=1
+                lines+="❌ ${plat}（OSS 上传失败）"$'\n'
+              elif [[ "$XBUDDY_UPLOAD_OSS" == "true" && -n "$oss_c" && "$oss_c" != "success" && "$oss_c" != "skipped" ]]; then
+                has_non_success=1
+                lines+="⚪ ${plat}（OSS 上传已取消）"$'\n'
+              else
+                lines+="✅ ${plat}"$'\n'
+                if [[ -n "${urls[$oss_name]:-}" ]]; then
+                  lines+="${urls[$oss_name]}"
+                fi
+              fi
+            elif [[ "$build_c" == "failure" ]]; then
+              has_build_failure=1
+              lines+="❌ ${plat}"$'\n'
+            elif [[ "$build_c" == "cancelled" ]]; then
               has_non_success=1
+              lines+="⚪ ${plat}"$'\n'
+            elif [[ "$build_c" == "skipped" ]]; then
+              lines+="⏭️ ${plat}"$'\n'
+            else
+              has_non_success=1
+              lines+="❔ ${plat}"$'\n'
             fi
-            case "$conclusion" in
-              success) icon="✅" ;; failure) icon="❌" ;; cancelled) icon="⚪" ;; skipped) icon="⏭️" ;; *) icon="❔" ;;
-            esac
-            lines+="${icon} ${name}"$'\n'
-            if [[ "$conclusion" == success && -n "${urls[$name]:-}" ]]; then lines+="${urls[$name]}"; fi
-            if [[ "$conclusion" == success && -n "${primary_feeds[$name]:-}" ]]; then
-              while IFS= read -r f; do [[ -n "$f" ]] && lines+="  主更新渠道：${f}"$'\n'; done <<< "${primary_feeds[$name]}"
-            fi
-          done <<< "$jobs"
+          done
           retry_tip=""
           if (( has_build_failure )); then
             title="❌ XBuddy 桌面端打包失败"
@@ -1051,14 +1278,13 @@ jobs:
           if (( ${#sign_parts[@]} > 1 )); then sign_line+=" / ${sign_parts[1]}"; fi
           release_notes_alerts=""
           if [[ "${RELEASE_NOTES_RESULT:-}" == "failure" ]]; then
-            if [[ "$XBUDDY_BRAND" == "xbuddy" ]]; then
-              release_notes_alerts+='⚠️ 更新日志自动生成失败（不影响安装包发布），可在 Actions 页面点击 "Re-run failed jobs" 单独补跑'$'\n'
-            else
-              release_notes_alerts+='⚠️ 获取 xbuddy 同版本更新日志失败（不影响安装包发布），可在 Actions 页面点击 "Re-run failed jobs" 单独补跑'$'\n'
-            fi
+            release_notes_alerts+='⚠️ 更新日志自动生成失败（不影响安装包发布），可在 Actions 页面点击 "Re-run failed jobs" 单独补跑'$'\n'
           fi
           if [[ "${SYNC_BKMS_DOC_RESULT:-}" == "failure" ]]; then
             release_notes_alerts+='⚠️ 同步更新日志到 bkms-doc (main) 失败，可在 Actions 页面点击 "Re-run failed jobs" 单独补推'$'\n'
+          fi
+          if [[ "${SYNC_RELEASE_RESULT:-}" == "failure" ]]; then
+            release_notes_alerts+='⚠️ 回写版本号或打标签到 xbuddy 仓库失败，请检查 YUNXIAO_GIT_TOKEN 权限或在 Actions 页面重跑'$'\n'
           fi
           text="${title}
           品牌：${XBUDDY_BRAND}
