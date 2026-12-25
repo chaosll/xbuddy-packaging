@@ -70,6 +70,7 @@ jobs:
       version: ${{ steps.prepare.outputs.version }}
       should_bump: ${{ steps.prepare.outputs.should_bump }}
       base_sha: ${{ steps.prepare.outputs.base_sha }}
+      engine_base_sha: ${{ steps.resolve_engine.outputs.engine_base_sha }}
     steps:
       - name: Set up Node.js
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
@@ -181,6 +182,98 @@ jobs:
         run: |
           set -euo pipefail
           node scripts/version.ts set --version "$XBUDDY_VERSION"
+
+      - name: Resolve DSH engine commit
+        id: resolve_engine
+        if: steps.prepare.outcome == 'success'
+        shell: bash
+        env:
+          REPO_URL: ${{ vars.YUNXIAO_HARNESS_REPO_URL }}
+          REPO_REF: ${{ inputs.engine_ref }}
+          REPO_TOKEN: ${{ secrets.YUNXIAO_GIT_TOKEN }}
+          WORK_DIR: ${{ runner.temp }}/dsh-resolve
+        run: |
+          set -euo pipefail
+          node --input-type=module <<'NODE'
+          import { execFileSync } from 'node:child_process'
+          import { appendFileSync, mkdirSync, rmSync } from 'node:fs'
+          const repoUrl = process.env.REPO_URL?.trim()
+          const ref = process.env.REPO_REF?.trim()
+          const token = process.env.REPO_TOKEN?.trim()
+          const workDir = process.env.WORK_DIR?.trim()
+          const githubOutput = process.env.GITHUB_OUTPUT?.trim()
+          if (!repoUrl || !ref || !token || !workDir || !githubOutput) {
+            throw new Error('缺少解析 xbuddy-harness 提交所需配置')
+          }
+          const basic = Buffer.from(`oauth2:${token}`, 'utf8').toString('base64')
+          const authHeader = `Authorization: Basic ${basic}`
+          console.log(`::add-mask::${basic}`)
+          console.log(`::add-mask::${authHeader}`)
+          const gitEnv = {
+            ...process.env,
+            GIT_TERMINAL_PROMPT: '0',
+            GIT_CONFIG_COUNT: '1',
+            GIT_CONFIG_KEY_0: 'http.extraHeader',
+            GIT_CONFIG_VALUE_0: authHeader,
+          }
+          const resolveViaLsRemote = () => {
+            const patterns = ref.startsWith('refs/')
+              ? [ref, `${ref}^{}`]
+              : [`refs/heads/${ref}`, `refs/tags/${ref}`, `refs/tags/${ref}^{}`]
+            const out = execFileSync('git', ['ls-remote', repoUrl, ...patterns], {
+              encoding: 'utf8',
+              env: gitEnv,
+            })
+            const refs = new Map()
+            for (const line of out.split(/\r?\n/)) {
+              const match = /^([0-9a-f]{40})\t(.+)$/i.exec(line.trim())
+              if (match) refs.set(match[2], match[1].toLowerCase())
+            }
+            if (ref.startsWith('refs/')) {
+              return refs.get(`${ref}^{}`) ?? refs.get(ref) ?? null
+            }
+            const branchSha = refs.get(`refs/heads/${ref}`)
+            const tagSha = refs.get(`refs/tags/${ref}^{}`) ?? refs.get(`refs/tags/${ref}`)
+            if (branchSha && tagSha && branchSha !== tagSha) return null
+            return branchSha ?? tagSha ?? null
+          }
+          let resolvedSha = resolveViaLsRemote()
+          if (!resolvedSha) {
+            rmSync(workDir, { recursive: true, force: true })
+            mkdirSync(workDir, { recursive: true })
+            try {
+              const git = (args, capture = false) =>
+                execFileSync('git', ['-C', workDir, ...args], {
+                  stdio: capture ? ['ignore', 'pipe', 'inherit'] : 'inherit',
+                  encoding: capture ? 'utf8' : undefined,
+                  env: gitEnv,
+                })
+              git(['init', '.'])
+              git(['remote', 'add', 'origin', repoUrl])
+              try {
+                git(['fetch', '--no-tags', '--depth=1', 'origin', ref])
+                resolvedSha = git(['rev-parse', '--verify', 'FETCH_HEAD^{commit}'], true).trim().toLowerCase()
+              } catch {
+                if (!/^[0-9a-f]{7,40}$/i.test(ref)) {
+                  throw new Error(`无法从云效拉取 xbuddy-harness 引用: ${ref}`)
+                }
+                try {
+                  git(['fetch', '--no-tags', 'origin'])
+                  resolvedSha = git(['rev-parse', '--verify', `${ref}^{commit}`], true).trim().toLowerCase()
+                } catch {
+                  throw new Error(`无法从云效检出 xbuddy-harness 提交: ${ref}`)
+                }
+              }
+            } finally {
+              rmSync(workDir, { recursive: true, force: true })
+            }
+          }
+          if (!/^[0-9a-f]{40}$/.test(resolvedSha)) {
+            throw new Error(`解析到的 xbuddy-harness 提交无效: ${resolvedSha}`)
+          }
+          appendFileSync(githubOutput, `engine_base_sha=${resolvedSha}\n`)
+          console.log(`✓ 已锁定 DSH 引擎提交: ref=${ref} commit=${resolvedSha.slice(0, 7)} (${resolvedSha})`)
+          NODE
 
       - name: Validate plugin manifests and third-party patches
         if: steps.prepare.outcome == 'success'
@@ -349,6 +442,7 @@ jobs:
         env:
           REPO_URL: ${{ vars.YUNXIAO_HARNESS_REPO_URL }}
           REPO_REF: ${{ inputs.engine_ref }}
+          BASE_SHA: ${{ needs.validate.outputs.engine_base_sha }}
           REPO_TOKEN: ${{ secrets.YUNXIAO_GIT_TOKEN }}
         run: |
           set -euo pipefail
@@ -357,6 +451,7 @@ jobs:
           import { mkdirSync, rmSync } from 'node:fs'
           const repoUrl = process.env.REPO_URL?.trim()
           const ref = process.env.REPO_REF?.trim()
+          const baseSha = process.env.BASE_SHA?.trim()
           const token = process.env.REPO_TOKEN?.trim()
           if (!repoUrl || !ref || !token) throw new Error('缺少云效拉取所需配置')
           const basic = Buffer.from(`oauth2:${token}`, 'utf8').toString('base64')
@@ -384,6 +479,18 @@ jobs:
               git(['checkout', '--detach', ref])
             } catch {
               throw new Error(`无法从云效检出 xbuddy-harness 提交: ${ref}`)
+            }
+          }
+          if (baseSha) {
+            const current = execFileSync('git', ['-C', 'dsh', 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim()
+            if (current !== baseSha) {
+              try {
+                git(['-c', `http.extraHeader=${authHeader}`, 'fetch', '--no-tags', '--depth=1', 'origin', baseSha])
+                git(['checkout', '--detach', 'FETCH_HEAD'])
+              } catch {
+                git(['-c', `http.extraHeader=${authHeader}`, 'fetch', '--no-tags', 'origin'])
+                git(['checkout', '--detach', baseSha])
+              }
             }
           }
           const head = execFileSync('git', ['-C', 'dsh', 'rev-parse', '--short', 'HEAD'], { encoding: 'utf8' }).trim()
@@ -1157,6 +1264,136 @@ jobs:
           execFileSync(process.execPath, args, { stdio: 'inherit', env: gitEnv })
           NODE
 
+      # 仅在 xbuddy 品牌同步打标时联动给 xbuddy-harness 打同名 v<version> 标签；若该提交已有 v<x>.<y>.<z> 标签则跳过
+      - name: Sync tag to xbuddy-harness on Yunxiao
+        if: ${{ inputs.brand == 'xbuddy' }}
+        shell: bash
+        env:
+          REPO_URL: ${{ vars.YUNXIAO_HARNESS_REPO_URL }}
+          REPO_REF: ${{ inputs.engine_ref }}
+          REPO_TOKEN: ${{ secrets.YUNXIAO_GIT_TOKEN }}
+          ENGINE_BASE_SHA: ${{ needs.validate.outputs.engine_base_sha }}
+          XBUDDY_VERSION: ${{ needs.validate.outputs.version }}
+          WORK_DIR: ${{ runner.temp }}/dsh-tag
+        run: |
+          set -euo pipefail
+          node --input-type=module <<'NODE'
+          import { execFileSync } from 'node:child_process'
+          import { mkdirSync, rmSync } from 'node:fs'
+          const repoUrl = process.env.REPO_URL?.trim()
+          const ref = process.env.REPO_REF?.trim()
+          const token = process.env.REPO_TOKEN?.trim()
+          const baseSha = process.env.ENGINE_BASE_SHA?.trim().toLowerCase()
+          const version = process.env.XBUDDY_VERSION?.trim()
+          const workDir = process.env.WORK_DIR?.trim()
+          if (!repoUrl || !ref || !token || !baseSha || !version || !workDir) {
+            throw new Error('缺少给 xbuddy-harness 打标签所需配置')
+          }
+          if (!/^[0-9a-f]{40}$/.test(baseSha)) {
+            throw new Error(`无效的 DSH 构建提交 SHA: ${baseSha}`)
+          }
+          if (!/^\d+\.\d+\.\d+$/.test(version)) {
+            throw new Error(`无效的发布版本号: ${version}`)
+          }
+          const targetTag = `v${version}`
+          const releaseTagRe = /^v\d+\.\d+\.\d+$/
+          const basic = Buffer.from(`oauth2:${token}`, 'utf8').toString('base64')
+          const authHeader = `Authorization: Basic ${basic}`
+          console.log(`::add-mask::${basic}`)
+          console.log(`::add-mask::${authHeader}`)
+          const gitEnv = {
+            ...process.env,
+            GIT_TERMINAL_PROMPT: '0',
+            GIT_CONFIG_COUNT: '1',
+            GIT_CONFIG_KEY_0: 'http.extraHeader',
+            GIT_CONFIG_VALUE_0: authHeader,
+          }
+          const rawTags = execFileSync('git', ['ls-remote', '--tags', repoUrl], {
+            encoding: 'utf8',
+            env: gitEnv,
+          })
+          // 兼容 lightweight tag 与 annotated tag（优先采用 ^{} 解引用后的最终 commit SHA）
+          const tagEntries = new Map()
+          for (const line of rawTags.split(/\r?\n/)) {
+            const match = /^([0-9a-f]{40})\trefs\/tags\/(.+)$/i.exec(line.trim())
+            if (!match) continue
+            const sha = match[1].toLowerCase()
+            const rawName = match[2]
+            const isPeeled = rawName.endsWith('^{}')
+            const tagName = isPeeled ? rawName.slice(0, -3) : rawName
+            const entry = tagEntries.get(tagName) ?? {}
+            if (isPeeled) entry.peeled = sha
+            else entry.sha = sha
+            tagEntries.set(tagName, entry)
+          }
+          const tagCommitMap = new Map()
+          for (const [tagName, entry] of tagEntries) {
+            const commitSha = entry.peeled ?? entry.sha
+            if (commitSha) tagCommitMap.set(tagName, commitSha)
+          }
+          const existingReleaseTags = [...tagCommitMap.entries()]
+            .filter(([tagName, commitSha]) => releaseTagRe.test(tagName) && commitSha === baseSha)
+            .map(([tagName]) => tagName)
+            .sort()
+          if (existingReleaseTags.length > 0) {
+            if (existingReleaseTags.includes(targetTag)) {
+              console.log(`DSH 引擎提交 ${baseSha.slice(0, 7)} 已存在标签 ${targetTag}，幂等跳过`)
+            } else {
+              console.log(
+                `DSH 引擎提交 ${baseSha.slice(0, 7)} 已存在发版标签 ${existingReleaseTags.join(', ')}（引擎未更新），跳过打标签 ${targetTag}`,
+              )
+            }
+            process.exit(0)
+          }
+          const existingTargetSha = tagCommitMap.get(targetTag)
+          if (existingTargetSha && existingTargetSha !== baseSha) {
+            console.log(
+              `::warning::DSH 引擎标签 ${targetTag} 已存在且指向不同提交（${existingTargetSha.slice(0, 7)}），跳过覆盖（当前构建提交 ${baseSha.slice(0, 7)}）`,
+            )
+            process.exit(0)
+          }
+          rmSync(workDir, { recursive: true, force: true })
+          mkdirSync(workDir, { recursive: true })
+          try {
+            const git = (args, capture = false) =>
+              execFileSync('git', ['-C', workDir, ...args], {
+                stdio: capture ? ['ignore', 'pipe', 'inherit'] : 'inherit',
+                encoding: capture ? 'utf8' : undefined,
+                env: gitEnv,
+              })
+            const hasCommit = () => {
+              try {
+                git(['cat-file', '-e', `${baseSha}^{commit}`])
+                return true
+              } catch {
+                return false
+              }
+            }
+            git(['init', '.'])
+            git(['remote', 'add', 'origin', repoUrl])
+            try {
+              git(['fetch', '--no-tags', '--depth=1', 'origin', baseSha])
+            } catch {
+              try {
+                git(['fetch', '--no-tags', '--depth=1', 'origin', ref])
+              } catch {
+                // ignore and fall back to full fetch below
+              }
+              if (!hasCommit()) {
+                git(['fetch', '--no-tags', 'origin'])
+              }
+            }
+            if (!hasCommit()) {
+              throw new Error(`无法在 xbuddy-harness 仓库中找到提交 ${baseSha}`)
+            }
+            git(['tag', targetTag, baseSha])
+            git(['push', 'origin', `refs/tags/${targetTag}`])
+            console.log(`✓ 已为 DSH 引擎创建并推送 Tag ${targetTag} -> ${baseSha.slice(0, 7)}`)
+          } finally {
+            rmSync(workDir, { recursive: true, force: true })
+          }
+          NODE
+
   notify:
     name: Notify
     needs: [validate, build, generate_release_notes, upload_oss, sync_bkms_doc, sync_release]
@@ -1284,7 +1521,7 @@ jobs:
             release_notes_alerts+='⚠️ 同步更新日志到 bkms-doc (main) 失败，可在 Actions 页面点击 "Re-run failed jobs" 单独补推'$'\n'
           fi
           if [[ "${SYNC_RELEASE_RESULT:-}" == "failure" ]]; then
-            release_notes_alerts+='⚠️ 回写版本号或打标签到 xbuddy 仓库失败，请检查 YUNXIAO_GIT_TOKEN 权限或在 Actions 页面重跑'$'\n'
+            release_notes_alerts+='⚠️ 回写版本号或打标签到 xbuddy / xbuddy-harness 仓库失败，请检查 YUNXIAO_GIT_TOKEN 权限或在 Actions 页面重跑'$'\n'
           fi
           text="${title}
           品牌：${XBUDDY_BRAND}

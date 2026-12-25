@@ -28,7 +28,7 @@
 
 当 `upload_oss=true` 时：
 
-- **自动升版与单 Tag 策略**（仅 `mode=prod`）：`validate` 阶段先计算目标版本号（`release_version` > `auto_bump_version` 末位 `+1`；若 `HEAD` 已定版则自动跳过），各构建 Job 锁定 `base_sha` 并在本地写入目标版本号后再编译。待 `upload_oss` 全绿后，`sync_release` 将 `package.json` 升版提交推回目标分支（`xbuddy_ref` 为 `main` 时顺手同步 `dev` 分支版本号，且不降级更高版本）；仅 `xbuddy` 品牌会打并推送 `v<version>` 标签（同名同提交幂等跳过，同名不同提交跳过不覆盖并告警）。
+- **自动升版与单 Tag 策略**（仅 `mode=prod`）：`validate` 阶段先计算目标版本号（`release_version` > `auto_bump_version` 末位 `+1`；若 `HEAD` 已定版则自动跳过）并锁定 `xbuddy` 的 `base_sha` 与 `xbuddy-harness` 的 `engine_base_sha`，各构建 Job 按锁定提交编译。待 `upload_oss` 全绿后，`sync_release` 将 `package.json` 升版提交推回目标分支（`xbuddy_ref` 为 `main` 时顺手同步 `dev` 分支版本号，且不降级更高版本）；仅 `xbuddy` 品牌会打并推送 `v<version>` 标签（同名同提交幂等跳过，同名不同提交跳过不覆盖并告警），同时联动给 `xbuddy-harness` 的本次构建提交打同版本号 `v<version>` 标签（若该提交已存在任意 `v<x>.<y>.<z>` 发版标签说明引擎未更新则自动跳过，忽略上游 `dsh-v*` 标签；同名不同提交同样跳过不覆盖并告警）。
 - **更新日志并发生成**（需 `generate_release_notes=true`）：`generate_release_notes` 与 `build` 并发执行，拉取 `xbuddy` 完整历史与所有 `v*` 标签（基准优先级：`release_notes_base_ref` > `merge-base(上个 v* 标签, HEAD)` > 历史版本首次生效提交 > 最近 30 条），若 `engines.dsh` 升级还会自动拉取 `deepseek-ai/deepseek-harness` GitHub Releases 中文更新说明并结合桌面端禁用模块清单裁剪。
   - **`xbuddy` 品牌 `prod`**：若 `bkms-doc` 已包含当前版本则直接复用，否则调 AI 生成并在 `upload_oss` 全绿后由 `sync_bkms_doc` 推送至 `bkms-doc` `main` 分支。
   - **其他品牌 `prod`**：`bkms-doc` 已有同版本则复用，否则独立调 AI 生成并仅写入该品牌自己的 OSS 更新清单（不写 `bkms-doc`、不打标签）。
@@ -59,7 +59,7 @@
 
 | 名称 | 必填条件 | 说明 |
 | --- | --- | --- |
-| `YUNXIAO_GIT_TOKEN` | 必填 | 云效个人访问令牌（按 `oauth2` 认证）：需具备 `xbuddy-harness` 读取权限；`prod` 自动升版打标还需具备 `xbuddy` 目标分支（如 `main`）、`dev` 分支及标签读写推送权限；`xbuddy` 正式版启用 `generate_release_notes` 时还需具备 `bkms-doc` `main` 分支读写与推送权限 |
+| `YUNXIAO_GIT_TOKEN` | 必填 | 云效个人访问令牌（按 `oauth2` 认证）：需具备 `xbuddy-harness` 读取及（`prod` 自动打标时）标签推送权限；`prod` 自动升版打标还需具备 `xbuddy` 目标分支（如 `main`）、`dev` 分支及标签读写推送权限；`xbuddy` 正式版启用 `generate_release_notes` 时还需具备 `bkms-doc` `main` 分支读写与推送权限 |
 | `RELEASE_NOTES_AI_API_KEY` | `upload_oss=true` 且 `generate_release_notes=true` 时必填 | 调用更新日志生成 AI 接口的 API Key |
 | `MACOS_P12_BASE64` | macOS 签名时必填 | Developer ID Application `.p12` 证书标准 Base64 编码 |
 | `MACOS_P12_PASSWORD` | macOS 签名时必填 | `.p12` 证书导出密码 |
